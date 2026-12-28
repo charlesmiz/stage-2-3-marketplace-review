@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { loadAuthoritativeMarketplaceConfig } from '@/lib/marketplace/config';
 import {
   isValidCoordinatePair,
   resolveActiveZoneForPoint,
@@ -37,10 +38,15 @@ export async function POST(request: NextRequest) {
   }
 
   const input = body as Record<string, unknown>;
-  const destinationLandmarkId =
-    typeof input.destinationLandmarkId === 'string'
+  const rawDestinationId =
+    typeof input.destinationLandmarkId === 'string' &&
+    input.destinationLandmarkId.trim()
       ? input.destinationLandmarkId.trim()
-      : '';
+      : typeof input.dropoffLandmarkId === 'string' &&
+          input.dropoffLandmarkId.trim()
+        ? input.dropoffLandmarkId.trim()
+        : '';
+  const destinationLandmarkId = rawDestinationId;
   const pickupLandmarkId =
     typeof input.pickupLandmarkId === 'string' && input.pickupLandmarkId.trim()
       ? input.pickupLandmarkId.trim()
@@ -187,7 +193,8 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const [routePricesRes, zonePricesRes] = await Promise.all([
+  const [config, routePricesRes, zonePricesRes] = await Promise.all([
+    loadAuthoritativeMarketplaceConfig(supabase),
     resolvedPickupLandmarkId
       ? supabase
           .from('directional_route_prices')
@@ -229,6 +236,7 @@ export async function POST(request: NextRequest) {
       },
       pickupAreaLabel: resolvedPickupLabel,
       guidance,
+      fareGuidanceRequired: config.requireFareGuidanceForRequest,
     },
     { status: 200 }
   );

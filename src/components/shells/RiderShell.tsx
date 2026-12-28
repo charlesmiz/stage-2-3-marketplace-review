@@ -7,7 +7,6 @@ import { Clock, LayoutDashboard, User } from 'lucide-react';
 import { BrandWordmark } from '@/components/ui/BrandWordmark';
 import { BottomNavBar, type BottomNavItem } from '@/components/ui/BottomNavBar';
 import { Button } from '@/components/ui/Button';
-import { NoticeBanner } from '@/components/ui/NoticeBanner';
 import { StatusIndicator } from '@/components/ui/StatusIndicator';
 import { SurfaceCard } from '@/components/ui/SurfaceCard';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
@@ -33,6 +32,7 @@ import type {
   RiderPreAgreementRequestView,
 } from '@/lib/marketplace/projections';
 import { deriveRiderPortalAccessState } from '@/lib/rider/application';
+import { parseRiderAvailabilityFromPayload } from '@/lib/marketplace/rider-availability';
 import type {
   AccountStatus,
   AppRole,
@@ -58,6 +58,7 @@ export interface RiderInitialState {
   verificationStatus?: RiderVerificationStatus | null;
   contactVerificationChannel?: RiderContactVerificationChannel | null;
   legacyVerificationReviewRequired?: boolean;
+  operationallyVerified?: boolean;
   rejectionReason?: string | null;
   pilotAreaCode?: string | null;
   plateNumber: string | null;
@@ -247,7 +248,7 @@ export function RiderShell({
     message: string;
   } | null>(null);
 
-  const accessState = deriveRiderPortalAccessState({
+  const baseAccessState = deriveRiderPortalAccessState({
     isAuthenticated: initialState.isAuthenticated,
     isAnonymous: Boolean(initialState.isAnonymous),
     role: initialState.role,
@@ -255,7 +256,35 @@ export function RiderShell({
     approvalStatus: initialState.approvalStatus,
   });
 
+  const hasCompletedVerification =
+    typeof initialState.operationallyVerified === 'boolean'
+      ? initialState.operationallyVerified
+      : initialState.approvalStatus === 'approved' &&
+        initialState.verificationStatus === 'verified' &&
+        !initialState.legacyVerificationReviewRequired;
+
+  const accessState =
+    baseAccessState === 'approved_rider' && !hasCompletedVerification
+      ? 'rider_pending_review'
+      : baseAccessState;
+
   const isApprovedRider = accessState === 'approved_rider';
+
+  const applyAvailabilitySnapshot = useCallback(
+    (payload: unknown): ReturnType<typeof parseRiderAvailabilityFromPayload> => {
+      const snapshot = parseRiderAvailabilityFromPayload(payload);
+      if (!snapshot) return null;
+      setAvailabilityStatus(snapshot.availabilityStatus);
+      setFreeExpiresAt(snapshot.freeExpiresAt);
+      setLocationUpdatedAt(snapshot.locationUpdatedAt);
+      setRequiresFreshLocationForFree(snapshot.requiresFreshLocationForFree);
+      if (snapshot.expiredReason) {
+        setAvailabilityNotice(snapshot.expiredReason);
+      }
+      return snapshot;
+    },
+    []
+  );
 
   const refreshAvailability = useCallback(async () => {
     if (!isApprovedRider) return;
@@ -263,20 +292,11 @@ export function RiderShell({
       const res = await fetch('/api/rider/availability', { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
-      if (data.availability) {
-        setAvailabilityStatus(
-          data.availability.availabilityStatus as RiderAvailabilityStatus
-        );
-        setFreeExpiresAt(data.availability.freeExpiresAt ?? null);
-        setLocationUpdatedAt(data.availability.locationUpdatedAt ?? null);
-        setRequiresFreshLocationForFree(
-          Boolean(data.availability.requiresFreshLocationForFree)
-        );
-      }
+      applyAvailabilitySnapshot(data);
     } catch {
       // Non-fatal
     }
-  }, [isApprovedRider]);
+  }, [isApprovedRider, applyAvailabilitySnapshot]);
 
   const refreshMarketplace = useCallback(async () => {
     if (!isApprovedRider) return;
@@ -328,45 +348,72 @@ export function RiderShell({
   }, [isApprovedRider, initialState.profileId, refreshMarketplace, refreshAvailability]);
 
   // Foreground GPS heartbeat every 90 seconds while Free and tab is visible
-  const pushForegroundLocation = useCallback(async (silent = false) => {
-    if (!silent) {
-      setLocationBusy(true);
-      setAvailabilityError(null);
-    }
-    try {
-      const pos = await captureBrowserPosition();
-      const res = await fetch('/api/rider/location', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'ZOGBEM',
-        },
-        body: JSON.stringify(pos),
-      });
-      const data = await res.json();
-      if (!res.ok) {
+  const pushForegroundLocation = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLocationBusy(true);
+        setAvailabilityError(null);
+      }
+      try {
+        const pos = await captureBrowserPosition();
+        const res = await fetch('/api/rider/location', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ZOGBEM',
+          },
+          body: JSON.stringify(pos),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (!silent) {
+            setAvailabilityError(
+              data.error || 'Could not update GPS location.'
+            );
+          }
+          return false;
+        }
+
+        const snapshot = applyAvailabilitySnapshot(data);
+        if (!snapshot) {
+          if (!silent) {
+            setAvailabilityError(
+              'Received an unexpected location response from the server.'
+            );
+          }
+          return false;
+        }
+
+        if (snapshot.autoMarkedUnavailable) {
+          setAvailabilityError(
+            snapshot.expiredReason ||
+              'Moved outside active ZOGBEM service coverage. Status changed to Offline.'
+          );
+        } else if (!silent) {
+          setAvailabilityNotice(
+            snapshot.zoneName
+              ? `Foreground GPS location refreshed (${snapshot.zoneName}).`
+              : snapshot.inServiceArea
+                ? 'Foreground GPS location refreshed.'
+                : 'GPS updated, but current coordinates are outside active service zones.'
+          );
+        }
+        return true;
+      } catch (err) {
         if (!silent) {
-          setAvailabilityError(data.error || 'Could not update GPS location.');
+          setAvailabilityError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to capture GPS location.'
+          );
         }
         return false;
+      } finally {
+        if (!silent) setLocationBusy(false);
       }
-      setLocationUpdatedAt(data.locationUpdatedAt ?? new Date().toISOString());
-      setRequiresFreshLocationForFree(false);
-      if (!silent) {
-        setAvailabilityNotice('Foreground GPS location refreshed.');
-      }
-      return true;
-    } catch (err) {
-      if (!silent) {
-        setAvailabilityError(
-          err instanceof Error ? err.message : 'Unable to capture GPS location.'
-        );
-      }
-      return false;
-    } finally {
-      if (!silent) setLocationBusy(false);
-    }
-  }, []);
+    },
+    [applyAvailabilitySnapshot]
+  );
 
   useEffect(() => {
     if (!isApprovedRider || availabilityStatus !== 'free') return;
@@ -414,28 +461,26 @@ export function RiderShell({
       const data = await res.json();
       if (!res.ok) {
         setAvailabilityError(data.error || 'Could not update availability status.');
+        void refreshAvailability();
         return;
       }
 
-      if (data.availability) {
-        setAvailabilityStatus(
-          data.availability.availabilityStatus as RiderAvailabilityStatus
+      const snapshot = applyAvailabilitySnapshot(data);
+      if (!snapshot) {
+        setAvailabilityError(
+          'Received an unexpected availability response from the server.'
         );
-        setFreeExpiresAt(data.availability.freeExpiresAt ?? null);
-        setLocationUpdatedAt(data.availability.locationUpdatedAt ?? null);
-        setRequiresFreshLocationForFree(
-          Boolean(data.availability.requiresFreshLocationForFree)
-        );
-      } else {
-        setAvailabilityStatus(next);
+        void refreshAvailability();
+        return;
       }
 
+      const freeMins = snapshot.freeDurationMinutes;
       setAvailabilityNotice(
-        next === 'free'
+        snapshot.availabilityStatus === 'free'
           ? forceRenew
-            ? 'Free mode renewed for another 30 minutes with fresh GPS.'
-            : 'You are now Free for 30 minutes and eligible for nearby ride requests.'
-          : next === 'busy'
+            ? `Free mode renewed for another ${freeMins} minutes with fresh GPS.`
+            : `You are now Free for ${freeMins} minutes and eligible for nearby ride requests.`
+          : snapshot.availabilityStatus === 'busy'
             ? 'Status set to Busy. New ride notifications are paused.'
             : 'Status set to Offline.'
       );
@@ -906,17 +951,6 @@ export function RiderShell({
 
         {isApprovedRider && (
           <>
-            {initialState.legacyVerificationReviewRequired && (
-              <div className="mb-5">
-                <NoticeBanner
-                  tone="info"
-                  title="Routine verification records update scheduled"
-                >
-                  Your approved rider access remains active. An administrator will complete a routine Migration 0011 verification review on your legacy rider record.
-                </NoticeBanner>
-              </div>
-            )}
-
             {activeTab === 'dashboard' &&
               (activeRide && currentRideStage ? (
                 currentRideStage === 'R05' ||

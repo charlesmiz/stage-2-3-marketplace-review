@@ -60,6 +60,7 @@ export function CustomerDiscoveryFlow({
   const [fareError, setFareError] = useState<string | null>(null);
   const [guidanceLoading, setGuidanceLoading] = useState(false);
   const [guidanceError, setGuidanceError] = useState<string | null>(null);
+  const [fareGuidanceRequired, setFareGuidanceRequired] = useState(true);
   const [pickupZoneLabel, setPickupZoneLabel] = useState<string | null>(null);
 
   const selectedPickupLandmark = draft.pickupLandmarkId
@@ -107,7 +108,7 @@ export function CustomerDiscoveryFlow({
             pickupLatitude: draft.pickupCoords ? draft.pickupCoords[0] : undefined,
             pickupLongitude: draft.pickupCoords ? draft.pickupCoords[1] : undefined,
             pickupLandmarkId: draft.pickupLandmarkId ?? undefined,
-            dropoffLandmarkId: draft.destination!.id,
+            destinationLandmarkId: draft.destination!.id,
           }),
         });
         const data = await res.json();
@@ -123,6 +124,11 @@ export function CustomerDiscoveryFlow({
         }
 
         setPickupZoneLabel(data.pickupZone?.name ?? null);
+        setFareGuidanceRequired(
+          typeof data.fareGuidanceRequired === 'boolean'
+            ? data.fareGuidanceRequired
+            : true
+        );
         const guidance: CustomerFareGuidanceBand | null = data.guidance
           ? {
               minFareNgn: data.guidance.minFareNgn,
@@ -678,7 +684,9 @@ export function CustomerDiscoveryFlow({
                 No published directional fare guidance for this direction yet
               </p>
               <p className="text-sm leading-relaxed text-ink-muted">
-                You can still propose your own whole Naira fare on the next step. ZOGBEM never invents placeholder fare ranges.
+                {fareGuidanceRequired
+                  ? 'Active directional fare guidance is required before submitting a ride request for this route or zone pair. Choose another supported destination.'
+                  : 'You can still propose your own whole Naira fare on the next step. ZOGBEM never invents placeholder fare ranges.'}
               </p>
             </div>
           )}
@@ -695,7 +703,12 @@ export function CustomerDiscoveryFlow({
           <Button
             variant="accent"
             size="lg"
-            disabled={guidanceLoading || Boolean(guidanceError) || !draft.destination}
+            disabled={
+              guidanceLoading ||
+              Boolean(guidanceError) ||
+              !draft.destination ||
+              (fareGuidanceRequired && !draft.guidance)
+            }
             onClick={() => onStepChange('C05')}
           >
             <span>Propose your fare</span>

@@ -128,7 +128,7 @@ test('UI Invariant: Zero /admin links anywhere in Customer or Rider UI component
   }
 });
 
-test('DB Safeguard: Migrations match the approved 0001-0014 ordered sequence', () => {
+test('DB Safeguard: Migrations match the approved 0001-0015 ordered sequence', () => {
   const expectedMigrations = [
     '0001_enums_and_extensions.sql',
     '0002_core_identities_and_sessions.sql',
@@ -144,6 +144,7 @@ test('DB Safeguard: Migrations match the approved 0001-0014 ordered sequence', (
     '0012_geographic_catalogue_and_zone_ward_links.sql',
     '0013_stage2_stage3_marketplace_schema.sql',
     '0014_stage2_stage3_marketplace_rpcs.sql',
+    '0015_stage2_stage3_security_remediation.sql',
   ];
   const files = fs
     .readdirSync(path.join(ROOT, 'supabase', 'migrations'))

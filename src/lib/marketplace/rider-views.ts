@@ -11,9 +11,10 @@ import {
 import type { RiderHistoryItem } from '@/components/rider/types';
 import type {
   LandmarkRecord,
+  NotificationStatus,
   OfferRecord,
-  RequestNotificationRecord,
   RideRequestRecord,
+  RideRequestStatus,
   ZoneRecord,
 } from '@/types/database';
 
@@ -23,52 +24,71 @@ export interface RiderMarketplaceBundle {
   history: RiderHistoryItem[];
 }
 
+interface IncomingRequestRpcRow {
+  notification_id: string;
+  ride_request_id: string;
+  notification_status: NotificationStatus;
+  distance_km: number | null;
+  matching_stage: number;
+  search_radius_m: number;
+  notification_expires_at: string;
+  request_status: RideRequestStatus;
+  pickup_zone_id: string;
+  pickup_zone_name: string | null;
+  pickup_area_label: string | null;
+  dropoff_landmark_id: string;
+  dropoff_landmark_name: string | null;
+  dropoff_zone_id: string;
+  dropoff_zone_name: string | null;
+  dropoff_note: string | null;
+  proposed_fare_ngn: number;
+  guidance_min_fare_ngn: number | null;
+  guidance_recommended_fare_ngn: number | null;
+  guidance_max_fare_ngn: number | null;
+  request_expires_at: string;
+  request_created_at: string;
+}
+
 /**
- * Loads an approved rider's strictly privacy-projected marketplace bundle:
+ * Loads an approved & verified rider's strictly privacy-projected marketplace bundle:
  *   - `activeRide`: unlocked coordinates, pickup note, and customer contact
  *     ONLY for the single ride where `matched_rider_id === riderProfileId`
  *     AND status is post-agreement (`agreed` | `rider_en_route` | `in_progress`).
- *   - `incomingRequests`: strictly pre-agreement masked projections for
- *     notified open/negotiating rides (ZERO coordinates, ZERO pickup note,
- *     ZERO customer name/phone).
- *   - `history`: completed/cancelled/expired rides matched to this rider.
+ *   - `incomingRequests`: loaded via the database-enforced `get_rider_incoming_requests()`
+ *     SECURITY DEFINER RPC which strictly omits exact pickup coordinates,
+ *     pickup_accuracy_m, pickup_note, pickup_landmark_id, and customer PII.
+ *   - `history`: completed/cancelled rides matched to this rider.
  */
 export async function loadRiderMarketplaceBundle(
   supabase: SupabaseClient,
   riderProfileId: string
 ): Promise<RiderMarketplaceBundle> {
-  const nowIso = new Date().toISOString();
-
-  const [matchedRidesRes, notifsRes, offersRes, feedbackRes] = await Promise.all([
-    supabase
-      .from('ride_requests')
-      .select('*')
-      .eq('matched_rider_id', riderProfileId)
-      .order('created_at', { ascending: false })
-      .limit(40),
-    supabase
-      .from('request_notifications')
-      .select('*')
-      .eq('rider_id', riderProfileId)
-      .neq('status', 'expired')
-      .gt('expires_at', nowIso)
-      .order('created_at', { ascending: false })
-      .limit(25),
-    supabase
-      .from('offers')
-      .select('*')
-      .eq('rider_id', riderProfileId)
-      .order('created_at', { ascending: false })
-      .limit(60),
-    supabase
-      .from('feedback')
-      .select('ride_request_id')
-      .eq('author_role', 'rider')
-      .eq('author_user_id', riderProfileId),
-  ]);
+  const [matchedRidesRes, incomingRpcRes, offersRes, feedbackRes] =
+    await Promise.all([
+      supabase
+        .from('ride_requests')
+        .select('*')
+        .eq('matched_rider_id', riderProfileId)
+        .order('created_at', { ascending: false })
+        .limit(40),
+      supabase.rpc('get_rider_incoming_requests'),
+      supabase
+        .from('offers')
+        .select('*')
+        .eq('rider_id', riderProfileId)
+        .order('created_at', { ascending: false })
+        .limit(60),
+      supabase
+        .from('feedback')
+        .select('ride_request_id')
+        .eq('author_role', 'rider')
+        .eq('author_user_id', riderProfileId),
+    ]);
 
   const matchedRides = (matchedRidesRes.data ?? []) as RideRequestRecord[];
-  const activeNotifs = (notifsRes.data ?? []) as RequestNotificationRecord[];
+  const incomingRows = (
+    Array.isArray(incomingRpcRes.data) ? incomingRpcRes.data : []
+  ) as IncomingRequestRpcRow[];
   const myOffers = (offersRes.data ?? []) as OfferRecord[];
   const feedbackRideIds = new Set<string>(
     ((feedbackRes.data ?? []) as Array<{ ride_request_id: string }>).map(
@@ -76,26 +96,10 @@ export async function loadRiderMarketplaceBundle(
     )
   );
 
-  // Load notified open/negotiating ride requests visible via RLS
-  const notifRideIds = Array.from(
-    new Set(activeNotifs.map((n) => n.ride_request_id))
-  );
-  let notifiedRides: RideRequestRecord[] = [];
-  if (notifRideIds.length > 0) {
-    const { data: notifRideRows } = await supabase
-      .from('ride_requests')
-      .select('*')
-      .in('id', notifRideIds)
-      .in('status', ['open', 'negotiating'])
-      .is('matched_rider_id', null)
-      .gt('expires_at', nowIso);
-    notifiedRides = (notifRideRows ?? []) as RideRequestRecord[];
-  }
-
-  const allRides = [...matchedRides, ...notifiedRides];
+  // Resolve landmarks and zones only for post-agreement matched rides
   const landmarkIds = new Set<string>();
   const zoneIds = new Set<string>();
-  for (const r of allRides) {
+  for (const r of matchedRides) {
     if (r.pickup_landmark_id) landmarkIds.add(r.pickup_landmark_id);
     if (r.dropoff_landmark_id) landmarkIds.add(r.dropoff_landmark_id);
     if (r.pickup_zone_id) zoneIds.add(r.pickup_zone_id);
@@ -160,7 +164,7 @@ export async function loadRiderMarketplaceBundle(
     }
   }
 
-  const buildSource = (
+  const buildMatchedSource = (
     r: RideRequestRecord,
     customerMeta?: { displayName: string | null; phone: string | null }
   ): RiderProjectionSource => {
@@ -213,39 +217,71 @@ export async function loadRiderMarketplaceBundle(
 
   const activeRide = activeMatchedRow
     ? projectRiderRidePostAgreement({
-        source: buildSource(activeMatchedRow, activeCustomerMeta),
+        source: buildMatchedSource(activeMatchedRow, activeCustomerMeta),
         requestingRiderId: riderProfileId,
         hasSubmittedFeedback: feedbackRideIds.has(activeMatchedRow.id),
       })
     : null;
 
-  const notifByRideId = new Map<string, RequestNotificationRecord>();
-  for (const n of activeNotifs) {
-    notifByRideId.set(n.ride_request_id, n);
-  }
-
-  // Filter out requests where this rider explicitly declined (notification responded without an active offer)
+  // Project pre-agreement incoming requests strictly from the safe DB RPC rows
   const incomingRequests: RiderPreAgreementRequestView[] = [];
-  for (const r of notifiedRides) {
-    const notif = notifByRideId.get(r.id);
-    const offersForRide = myOffers.filter((o) => o.ride_request_id === r.id);
+  for (const row of incomingRows) {
+    const offersForRide = myOffers.filter(
+      (o) => o.ride_request_id === row.ride_request_id
+    );
     const hasCounteroffered = offersForRide.some(
       (o) => o.actor_type === 'rider' && o.offer_kind === 'counteroffer'
     );
     const latestOffer = offersForRide[0] ?? null;
 
     // If rider marked notification responded and submitted NO offer, they declined this request
-    if (notif?.status === 'responded' && offersForRide.length === 0) {
+    if (row.notification_status === 'responded' && offersForRide.length === 0) {
       continue;
     }
 
-    // Never leak customer contact or exact coordinates into pre-agreement projection
+    const safeSource: RiderProjectionSource = {
+      id: row.ride_request_id,
+      status: row.request_status,
+      matchedRiderId: null,
+      pickupAreaLabel: row.pickup_area_label,
+      pickupZoneName: row.pickup_zone_name ?? 'Service Area',
+      pickupLandmarkName: null,
+      pickupLatitude: null,
+      pickupLongitude: null,
+      pickupAccuracyMeters: null,
+      pickupNote: null,
+      dropoffLandmarkName: row.dropoff_landmark_name ?? 'Verified Destination',
+      dropoffZoneName: row.dropoff_zone_name ?? 'Service Area',
+      dropoffLatitude: null,
+      dropoffLongitude: null,
+      dropoffNote: row.dropoff_note,
+      proposedFareNgn: row.proposed_fare_ngn,
+      agreedFareNgn: null,
+      guidanceMinFareNgn: row.guidance_min_fare_ngn,
+      guidanceRecommendedFareNgn: row.guidance_recommended_fare_ngn,
+      guidanceMaxFareNgn: row.guidance_max_fare_ngn,
+      searchRadiusMeters: Number(row.search_radius_m ?? 1000),
+      matchingStage: Number(row.matching_stage ?? 1),
+      expiresAt: row.request_expires_at,
+      createdAt: row.request_created_at,
+      customerDisplayName: null,
+      customerPhone: null,
+      customerAgreedAt: null,
+      riderAgreedAt: null,
+      riderEnRouteAt: null,
+      arrivedAt: null,
+      tripStartedAt: null,
+      completedAt: null,
+      cancelledAt: null,
+      cancellationReason: null,
+    };
+
     incomingRequests.push(
       projectRiderRequestPreAgreement({
-        source: buildSource(r),
+        source: safeSource,
         approxDistanceKm:
-          notif?.distance_km !== undefined && notif?.distance_km !== null
-            ? Number(notif.distance_km)
+          row.distance_km !== undefined && row.distance_km !== null
+            ? Number(row.distance_km)
             : null,
         myOffer: latestOffer
           ? {

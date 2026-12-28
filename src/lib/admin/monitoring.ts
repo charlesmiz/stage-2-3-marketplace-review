@@ -1,5 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { loadAuthoritativeMarketplaceConfig } from '@/lib/marketplace/config';
 import {
+  hasCompletedOperationalVerification,
   isRiderFreeExpired,
   isRiderLocationStale,
 } from '@/lib/marketplace/matching';
@@ -31,6 +33,7 @@ export async function loadAdminMonitoringWithClient(
   | { ok: false; status: number; error: string }
 > {
   const [
+    config,
     ridesRes,
     ridersRes,
     notifsRes,
@@ -40,6 +43,7 @@ export async function loadAdminMonitoringWithClient(
     zonesRes,
     profilesRes,
   ] = await Promise.all([
+    loadAuthoritativeMarketplaceConfig(supabase),
     supabase
       .from('ride_requests')
       .select('*')
@@ -48,7 +52,7 @@ export async function loadAdminMonitoringWithClient(
     supabase
       .from('riders')
       .select(
-        'profile_id, approval_status, availability_status, is_online, free_expires_at, location_updated_at, location_zone_id'
+        'profile_id, approval_status, verification_status, contact_verified_at, identity_verified_at, eligibility_verified_at, legacy_verification_review_required, availability_status, is_online, free_expires_at, location_updated_at, location_zone_id'
       ),
     supabase
       .from('request_notifications')
@@ -60,11 +64,7 @@ export async function loadAdminMonitoringWithClient(
       .select('id, ride_request_id, rider_id, status, offer_kind, proposed_fare_ngn')
       .order('created_at', { ascending: false })
       .limit(400),
-    supabase
-      .from('trip_problem_reports')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(80),
+    supabase.rpc('admin_list_trip_problem_reports', { p_limit: 80 }),
     supabase.from('landmarks').select('id, name'),
     supabase.from('zones').select('id, name'),
     supabase.from('profiles').select('id, full_name'),
@@ -84,6 +84,11 @@ export async function loadAdminMonitoringWithClient(
     RiderRecord,
     | 'profile_id'
     | 'approval_status'
+    | 'verification_status'
+    | 'contact_verified_at'
+    | 'identity_verified_at'
+    | 'eligibility_verified_at'
+    | 'legacy_verification_review_required'
     | 'availability_status'
     | 'is_online'
     | 'free_expires_at'
@@ -98,7 +103,9 @@ export async function loadAdminMonitoringWithClient(
     OfferRecord,
     'id' | 'ride_request_id' | 'rider_id' | 'status' | 'offer_kind' | 'proposed_fare_ngn'
   >[];
-  const reports = (reportsRes.data ?? []) as TripProblemReportRecord[];
+  const reports = (
+    Array.isArray(reportsRes.data) ? reportsRes.data : []
+  ) as TripProblemReportRecord[];
 
   const landmarkNameById = new Map(
     ((landmarksRes.data ?? []) as Pick<LandmarkRecord, 'id' | 'name'>[]).map(
@@ -134,8 +141,17 @@ export async function loadAdminMonitoringWithClient(
     );
   }
 
-  // Compute rider availability breakdown
-  const approvedRiders = riders.filter((r) => r.approval_status === 'approved');
+  // Compute rider availability breakdown using authoritative app_config & completed verification
+  const approvedRiders = riders.filter((r) =>
+    hasCompletedOperationalVerification({
+      approvalStatus: r.approval_status,
+      verificationStatus: r.verification_status,
+      legacyVerificationReviewRequired: r.legacy_verification_review_required,
+      contactVerifiedAt: r.contact_verified_at,
+      identityVerifiedAt: r.identity_verified_at,
+      eligibilityVerifiedAt: r.eligibility_verified_at,
+    })
+  );
   let freeEligibleCount = 0;
   let busyCount = 0;
   let offlineCount = 0;
@@ -147,7 +163,11 @@ export async function loadAdminMonitoringWithClient(
       busyCount += 1;
     } else if (status === 'free') {
       const expired = isRiderFreeExpired(r.free_expires_at, nowMs);
-      const stale = isRiderLocationStale(r.location_updated_at, nowMs);
+      const stale = isRiderLocationStale(
+        r.location_updated_at,
+        nowMs,
+        config.riderLocationStaleMinutes
+      );
       if (stale) staleLocationCount += 1;
       if (!expired && !stale && r.location_zone_id) {
         freeEligibleCount += 1;
@@ -177,11 +197,19 @@ export async function loadAdminMonitoringWithClient(
   let totalTimeToAgreeSec = 0;
   let agreeSampleSize = 0;
   for (const r of matchedRides) {
-    const agreedAt = r.customer_agreed_at && r.rider_agreed_at
-      ? Math.max(Date.parse(r.customer_agreed_at), Date.parse(r.rider_agreed_at))
-      : NaN;
+    const agreedAt =
+      r.customer_agreed_at && r.rider_agreed_at
+        ? Math.max(
+            Date.parse(r.customer_agreed_at),
+            Date.parse(r.rider_agreed_at)
+          )
+        : NaN;
     const createdAt = Date.parse(r.created_at);
-    if (!Number.isNaN(agreedAt) && !Number.isNaN(createdAt) && agreedAt >= createdAt) {
+    if (
+      !Number.isNaN(agreedAt) &&
+      !Number.isNaN(createdAt) &&
+      agreedAt >= createdAt
+    ) {
       totalTimeToAgreeSec += (agreedAt - createdAt) / 1000;
       agreeSampleSize += 1;
     }
@@ -212,7 +240,7 @@ export async function loadAdminMonitoringWithClient(
       proposedFareNgn: r.proposed_fare_ngn,
       agreedFareNgn: r.agreed_fare_ngn,
       status: r.status,
-      searchRadiusMeters: Number(r.search_radius_m ?? 1000),
+      searchRadiusMeters: Number(r.search_radius_m ?? config.matchingRadiusStagesM[0]),
       matchingStage: Number(r.matching_stage ?? 1),
       notifiedCount: notifCountByRide.get(r.id) ?? 0,
       offersCount: offerCountByRide.get(r.id) ?? 0,

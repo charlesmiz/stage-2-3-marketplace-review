@@ -4,6 +4,11 @@ import {
   roundApproxDistanceKm,
   type GeoPoint,
 } from '@/lib/marketplace/geo';
+import {
+  buildMatchingStageSchedule,
+  DEFAULT_MARKETPLACE_CONFIG,
+  type MarketplaceConfig,
+} from '@/lib/marketplace/config';
 import type {
   AccountStatus,
   RiderApprovalStatus,
@@ -12,7 +17,7 @@ import type {
 } from '@/types/database';
 
 /**
- * Authoritative Stage 3 matching rules:
+ * Default Stage 3 matching schedule (overridden at runtime by public.app_config):
  *   - Stage 1 (0s):    1.0 km straight-line radius
  *   - Stage 2 (60s):   1.5 km straight-line radius
  *   - Stage 3 (120s):  2.0 km straight-line radius
@@ -25,16 +30,15 @@ export interface MatchingStageConfig {
   radiusMeters: number;
 }
 
-export const MATCHING_STAGE_SCHEDULE: readonly MatchingStageConfig[] = [
-  { stage: 1, elapsedSeconds: 0, radiusMeters: 1000 },
-  { stage: 2, elapsedSeconds: 60, radiusMeters: 1500 },
-  { stage: 3, elapsedSeconds: 120, radiusMeters: 2000 },
-] as const;
+export const MATCHING_STAGE_SCHEDULE: readonly MatchingStageConfig[] =
+  buildMatchingStageSchedule(DEFAULT_MARKETPLACE_CONFIG);
 
-export const MATCHING_BATCH_SIZE = 5;
-export const REQUEST_EXPIRY_SECONDS = 180;
-export const RIDER_FREE_DURATION_MINUTES = 30;
-export const RIDER_LOCATION_STALE_MINUTES = 10;
+export const MATCHING_BATCH_SIZE = DEFAULT_MARKETPLACE_CONFIG.matchingBatchSize;
+export const REQUEST_EXPIRY_SECONDS = DEFAULT_MARKETPLACE_CONFIG.requestExpirySeconds;
+export const RIDER_FREE_DURATION_MINUTES =
+  DEFAULT_MARKETPLACE_CONFIG.riderFreeDurationMinutes;
+export const RIDER_LOCATION_STALE_MINUTES =
+  DEFAULT_MARKETPLACE_CONFIG.riderLocationStaleMinutes;
 
 export interface MatchingRiderCandidate {
   profileId: string;
@@ -43,6 +47,9 @@ export interface MatchingRiderCandidate {
   approvalStatus: RiderApprovalStatus;
   verificationStatus: RiderVerificationStatus;
   legacyVerificationReviewRequired: boolean;
+  contactVerifiedAt?: string | null;
+  identityVerifiedAt?: string | null;
+  eligibilityVerifiedAt?: string | null;
   availabilityStatus: RiderAvailabilityStatus;
   freeExpiresAt: string | null;
   currentLatitude: number | null;
@@ -88,6 +95,42 @@ export function isRiderLocationStale(
   return nowMs - parsed > staleThresholdMinutes * 60 * 1000;
 }
 
+/**
+ * Evaluates whether a rider satisfies completed operational verification.
+ * Legacy riders awaiting verification review are NOT exempt.
+ */
+export function hasCompletedOperationalVerification(candidate: {
+  approvalStatus: RiderApprovalStatus;
+  verificationStatus: RiderVerificationStatus;
+  legacyVerificationReviewRequired: boolean;
+  contactVerifiedAt?: string | null;
+  identityVerifiedAt?: string | null;
+  eligibilityVerifiedAt?: string | null;
+}): boolean {
+  if (candidate.approvalStatus !== 'approved') return false;
+  if (candidate.verificationStatus !== 'verified') return false;
+  if (candidate.legacyVerificationReviewRequired) return false;
+  if (
+    candidate.contactVerifiedAt !== undefined &&
+    !candidate.contactVerifiedAt
+  ) {
+    return false;
+  }
+  if (
+    candidate.identityVerifiedAt !== undefined &&
+    !candidate.identityVerifiedAt
+  ) {
+    return false;
+  }
+  if (
+    candidate.eligibilityVerifiedAt !== undefined &&
+    !candidate.eligibilityVerifiedAt
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function evaluateRiderMatchingEligibility(
   candidate: MatchingRiderCandidate,
   pilotAreaCode: string,
@@ -100,10 +143,7 @@ export function evaluateRiderMatchingEligibility(
   if (candidate.approvalStatus !== 'approved') {
     return { eligible: false, reason: 'not_approved' };
   }
-  if (
-    candidate.verificationStatus !== 'verified' &&
-    !candidate.legacyVerificationReviewRequired
-  ) {
+  if (!hasCompletedOperationalVerification(candidate)) {
     return { eligible: false, reason: 'not_verified' };
   }
   if (candidate.pilotAreaCode !== pilotAreaCode) {
@@ -141,30 +181,35 @@ export function evaluateRiderMatchingEligibility(
 
 /**
  * Determines the matching stage (1, 2, or 3) or 'expired' given request creation
- * time and current server timestamp.
+ * time, authoritative app_config, and current server timestamp.
  */
 export function evaluateMatchingStageForTime(params: {
   createdAtIso: string;
   expiresAtIso: string;
   nowMs: number;
+  config?: MarketplaceConfig;
 }): { expired: boolean; stage: 1 | 2 | 3; radiusMeters: number } {
+  const cfg = params.config ?? DEFAULT_MARKETPLACE_CONFIG;
+  const schedule = buildMatchingStageSchedule(cfg);
+  const maxRadius = schedule[schedule.length - 1].radiusMeters;
+
   const createdMs = Date.parse(params.createdAtIso);
   const expiresMs = Date.parse(params.expiresAtIso);
 
   if (!Number.isNaN(expiresMs) && params.nowMs >= expiresMs) {
-    return { expired: true, stage: 3, radiusMeters: 2000 };
+    return { expired: true, stage: 3, radiusMeters: maxRadius };
   }
 
   const elapsedSeconds = Number.isNaN(createdMs)
     ? 0
     : Math.max(0, (params.nowMs - createdMs) / 1000);
 
-  if (elapsedSeconds >= REQUEST_EXPIRY_SECONDS) {
-    return { expired: true, stage: 3, radiusMeters: 2000 };
+  if (elapsedSeconds >= cfg.requestExpirySeconds) {
+    return { expired: true, stage: 3, radiusMeters: maxRadius };
   }
 
-  let active: MatchingStageConfig = MATCHING_STAGE_SCHEDULE[0];
-  for (const step of MATCHING_STAGE_SCHEDULE) {
+  let active: MatchingStageConfig = schedule[0];
+  for (const step of schedule) {
     if (elapsedSeconds >= step.elapsedSeconds) {
       active = step;
     }
@@ -197,8 +242,12 @@ export function selectNextRiderBatch(params: {
   nowMs: number;
   batchSize?: number;
   staleThresholdMinutes?: number;
+  config?: MarketplaceConfig;
 }): SelectedRiderMatch[] {
-  const limit = params.batchSize ?? MATCHING_BATCH_SIZE;
+  const cfg = params.config ?? DEFAULT_MARKETPLACE_CONFIG;
+  const limit = params.batchSize ?? cfg.matchingBatchSize;
+  const staleMinutes =
+    params.staleThresholdMinutes ?? cfg.riderLocationStaleMinutes;
   const maxKm = params.radiusMeters / 1000;
 
   const eligibleMatches: SelectedRiderMatch[] = [];
@@ -211,7 +260,7 @@ export function selectNextRiderBatch(params: {
       candidate,
       params.pilotAreaCode,
       params.nowMs,
-      params.staleThresholdMinutes
+      staleMinutes
     );
     if (!eligibility.eligible) continue;
 

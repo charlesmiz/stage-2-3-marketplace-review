@@ -43,6 +43,7 @@ import {
 import {
   evaluateMatchingStageForTime,
   evaluateRiderMatchingEligibility,
+  hasCompletedOperationalVerification,
   isRiderFreeExpired,
   isRiderLocationStale,
   MATCHING_BATCH_SIZE,
@@ -53,6 +54,16 @@ import {
   selectNextRiderBatch,
   type MatchingRiderCandidate,
 } from '@/lib/marketplace/matching';
+import {
+  buildMatchingStageSchedule,
+  DEFAULT_MARKETPLACE_CONFIG,
+  parseMarketplaceConfig,
+} from '@/lib/marketplace/config';
+import { buildFailClosedMatchingCandidates } from '@/lib/marketplace/dispatcher';
+import {
+  buildRiderAvailabilityResponse,
+  parseRiderAvailabilityFromPayload,
+} from '@/lib/marketplace/rider-availability';
 import {
   extractFirstName,
   isPostAgreementStatus,
@@ -1026,6 +1037,12 @@ class AtomicMarketplaceSimulator {
     if (req.status !== 'open' && req.status !== 'negotiating') {
       return { ok: false, code: 409 };
     }
+    const notif = this.notifications.find(
+      (n) => n.requestId === requestId && n.riderId === riderId
+    );
+    if (notif && notif.status !== 'pending') {
+      return { ok: false, code: 403 };
+    }
     if (rider.availabilityStatus !== 'free') {
       return { ok: false, code: 409 };
     }
@@ -1285,3 +1302,696 @@ test('Integration: Server-side expiry transitions unmatched request after 180s w
   });
   assert.equal(stageAtExpiry.expired, true);
 });
+
+// ============================================================================
+// 4. REMEDIATION UNIT TESTS — AUTHORITATIVE APP_CONFIG, VERIFICATION,
+//    FAIL-CLOSED MATCHING CANDIDATES, & RIDER AVAILABILITY CONTRACT
+// ============================================================================
+
+test('Unit (Remediation): parseMarketplaceConfig honors authoritative app_config values and safely bounds malformed inputs', () => {
+  const defaults = parseMarketplaceConfig([]);
+  assert.deepEqual(defaults, DEFAULT_MARKETPLACE_CONFIG);
+  assert.equal(defaults.requireFareGuidanceForRequest, true);
+  assert.equal(defaults.matchingBatchSize, 5);
+  assert.equal(defaults.requestExpirySeconds, 180);
+  assert.deepEqual(defaults.matchingRadiusStagesM, [1000, 1500, 2000]);
+
+  // Valid custom configuration from app_config
+  const custom = parseMarketplaceConfig([
+    { key: 'matching_batch_size', value: 3 },
+    { key: 'matching_radius_stages_m', value: [800, 1400, 2500] },
+    { key: 'matching_stage_intervals_s', value: [0, 45, 90] },
+    { key: 'request_expiry_seconds', value: 240 },
+    { key: 'rider_free_duration_minutes', value: 45 },
+    { key: 'rider_location_stale_minutes', value: 15 },
+    { key: 'require_fare_guidance_for_request', value: false },
+  ]);
+  assert.equal(custom.matchingBatchSize, 3);
+  assert.deepEqual(custom.matchingRadiusStagesM, [800, 1400, 2500]);
+  assert.deepEqual(custom.matchingStageIntervalsS, [0, 45, 90]);
+  assert.equal(custom.requestExpirySeconds, 240);
+  assert.equal(custom.riderFreeDurationMinutes, 45);
+  assert.equal(custom.riderLocationStaleMinutes, 15);
+  assert.equal(custom.requireFareGuidanceForRequest, false);
+
+  const customSchedule = buildMatchingStageSchedule(custom);
+  assert.deepEqual(customSchedule, [
+    { stage: 1, elapsedSeconds: 0, radiusMeters: 800 },
+    { stage: 2, elapsedSeconds: 45, radiusMeters: 1400 },
+    { stage: 3, elapsedSeconds: 90, radiusMeters: 2500 },
+  ]);
+
+  // Custom schedule drives evaluateMatchingStageForTime and selectNextRiderBatch
+  const evalStage2 = evaluateMatchingStageForTime({
+    createdAtIso: '2026-06-01T12:00:00.000Z',
+    expiresAtIso: '2026-06-01T12:04:00.000Z',
+    nowMs: Date.parse('2026-06-01T12:00:50.000Z'),
+    config: custom,
+  });
+  assert.equal(evalStage2.expired, false);
+  assert.equal(evalStage2.stage, 2);
+  assert.equal(evalStage2.radiusMeters, 1400);
+
+  // Malformed or out-of-bounds values clamp or fall back safely
+  const malformed = parseMarketplaceConfig([
+    { key: 'matching_batch_size', value: 'bad-int' },
+    { key: 'matching_radius_stages_m', value: ['bad', null] },
+    { key: 'matching_stage_intervals_s', value: 'not-an-array' },
+    { key: 'request_expiry_seconds', value: 'bad-int' },
+    { key: 'rider_free_duration_minutes', value: 'bad-int' },
+    { key: 'rider_location_stale_minutes', value: 'bad-int' },
+    { key: 'require_fare_guidance_for_request', value: 'invalid' },
+  ]);
+  assert.equal(malformed.matchingBatchSize, DEFAULT_MARKETPLACE_CONFIG.matchingBatchSize);
+  assert.deepEqual(
+    malformed.matchingRadiusStagesM,
+    DEFAULT_MARKETPLACE_CONFIG.matchingRadiusStagesM
+  );
+  assert.deepEqual(
+    malformed.matchingStageIntervalsS,
+    DEFAULT_MARKETPLACE_CONFIG.matchingStageIntervalsS
+  );
+  assert.equal(
+    malformed.requestExpirySeconds,
+    DEFAULT_MARKETPLACE_CONFIG.requestExpirySeconds
+  );
+  assert.equal(
+    malformed.riderFreeDurationMinutes,
+    DEFAULT_MARKETPLACE_CONFIG.riderFreeDurationMinutes
+  );
+  assert.equal(
+    malformed.riderLocationStaleMinutes,
+    DEFAULT_MARKETPLACE_CONFIG.riderLocationStaleMinutes
+  );
+  assert.equal(malformed.requireFareGuidanceForRequest, true);
+
+  // Out-of-range numeric values are clamped strictly within operational bounds
+  const clamped = parseMarketplaceConfig([
+    { key: 'matching_batch_size', value: -999 },
+    { key: 'request_expiry_seconds', value: 999999 },
+    { key: 'rider_free_duration_minutes', value: 0 },
+    { key: 'rider_location_stale_minutes', value: 500 },
+  ]);
+  assert.equal(clamped.matchingBatchSize, 1);
+  assert.equal(clamped.requestExpirySeconds, 1800);
+  assert.equal(clamped.riderFreeDurationMinutes, 5);
+  assert.equal(clamped.riderLocationStaleMinutes, 60);
+});
+
+test('Unit (Remediation): Completed operational verification removes legacy exemption and enforces all three timestamps when present', () => {
+  const now = Date.parse('2026-06-01T12:00:00.000Z');
+  const fullVerified = {
+    approvalStatus: 'approved' as const,
+    verificationStatus: 'verified' as const,
+    legacyVerificationReviewRequired: false,
+    contactVerifiedAt: '2026-05-01T10:00:00Z',
+    identityVerifiedAt: '2026-05-01T10:05:00Z',
+    eligibilityVerifiedAt: '2026-05-01T10:10:00Z',
+  };
+  assert.equal(hasCompletedOperationalVerification(fullVerified), true);
+
+  // Legacy-exempt rider MUST now be rejected
+  assert.equal(
+    hasCompletedOperationalVerification({
+      ...fullVerified,
+      legacyVerificationReviewRequired: true,
+    }),
+    false
+  );
+  // Missing any verification timestamp MUST be rejected
+  assert.equal(
+    hasCompletedOperationalVerification({
+      ...fullVerified,
+      contactVerifiedAt: null,
+    }),
+    false
+  );
+  assert.equal(
+    hasCompletedOperationalVerification({
+      ...fullVerified,
+      identityVerifiedAt: null,
+    }),
+    false
+  );
+  assert.equal(
+    hasCompletedOperationalVerification({
+      ...fullVerified,
+      eligibilityVerifiedAt: null,
+    }),
+    false
+  );
+  // Unverified status MUST be rejected even if approved
+  assert.equal(
+    hasCompletedOperationalVerification({
+      ...fullVerified,
+      verificationStatus: 'pending_review',
+    }),
+    false
+  );
+
+  // Matching eligibility rejects legacy-review-required rider
+  const legacyCandidate = makeEligibleRider({
+    legacyVerificationReviewRequired: true,
+  });
+  const res = evaluateRiderMatchingEligibility(legacyCandidate, 'ilorin_pilot', now);
+  assert.equal(res.eligible, false);
+  assert.equal(res.reason, 'not_verified');
+});
+
+test('Unit (Remediation): Fail-closed matching candidate loader aborts on query errors, defaults missing profiles to suspended, and independently validates zone polygons', () => {
+  const activeZones: ActiveZoneBoundary[] = [
+    {
+      id: 'zone-tanke',
+      code: 'tanke',
+      name: 'Tanke',
+      pilot_area_code: 'ilorin_pilot',
+      is_active: true,
+      boundary_geojson: TEST_SQUARE_POLYGON,
+    },
+  ];
+
+  // Any query error -> fail closed (ok: false, candidates: [])
+  assert.equal(
+    buildFailClosedMatchingCandidates({
+      pilotAreaCode: 'ilorin_pilot',
+      ridersRows: [],
+      ridersError: { message: 'db timeout' },
+      activeRidesRows: [],
+      activeRidesError: null,
+      zonesRows: activeZones,
+      zonesError: null,
+    }).ok,
+    false
+  );
+  assert.equal(
+    buildFailClosedMatchingCandidates({
+      pilotAreaCode: 'ilorin_pilot',
+      ridersRows: [],
+      ridersError: null,
+      activeRidesRows: null,
+      activeRidesError: { message: 'active rides error' },
+      zonesRows: activeZones,
+      zonesError: null,
+    }).ok,
+    false
+  );
+  assert.equal(
+    buildFailClosedMatchingCandidates({
+      pilotAreaCode: 'ilorin_pilot',
+      ridersRows: [],
+      ridersError: null,
+      activeRidesRows: [],
+      activeRidesError: null,
+      zonesRows: null,
+      zonesError: { message: 'zones error' },
+    }).ok,
+    false
+  );
+
+  // Missing profile relation defaults to 'suspended' (NEVER 'active')
+  // Spoofed location_zone_id with outside coordinates resolves locationZoneId: null
+  const loaded = buildFailClosedMatchingCandidates({
+    pilotAreaCode: 'ilorin_pilot',
+    ridersError: null,
+    activeRidesError: null,
+    zonesError: null,
+    zonesRows: activeZones,
+    activeRidesRows: [{ matched_rider_id: 'rider-busy' }],
+    ridersRows: [
+      {
+        profile_id: 'rider-missing-profile',
+        pilot_area_code: 'ilorin_pilot',
+        approval_status: 'approved',
+        verification_status: 'verified',
+        legacy_verification_review_required: false,
+        contact_verified_at: '2026-05-01T10:00:00Z',
+        identity_verified_at: '2026-05-01T10:00:00Z',
+        eligibility_verified_at: '2026-05-01T10:00:00Z',
+        availability_status: 'free',
+        free_expires_at: '2026-06-01T12:30:00Z',
+        current_latitude: 8.5,
+        current_longitude: 4.5,
+        location_updated_at: '2026-06-01T11:59:00Z',
+        location_zone_id: 'zone-tanke',
+        requires_fresh_location_for_free: false,
+        profiles: null,
+      },
+      {
+        profile_id: 'rider-outside-polygon',
+        pilot_area_code: 'ilorin_pilot',
+        approval_status: 'approved',
+        verification_status: 'verified',
+        legacy_verification_review_required: false,
+        contact_verified_at: '2026-05-01T10:00:00Z',
+        identity_verified_at: '2026-05-01T10:00:00Z',
+        eligibility_verified_at: '2026-05-01T10:00:00Z',
+        availability_status: 'free',
+        free_expires_at: '2026-06-01T12:30:00Z',
+        current_latitude: 9.25, // outside TEST_SQUARE_POLYGON!
+        current_longitude: 5.25,
+        location_updated_at: '2026-06-01T11:59:00Z',
+        location_zone_id: 'zone-tanke', // spoofed/stale stored zone ID
+        requires_fresh_location_for_free: false,
+        profiles: { account_status: 'active' },
+      },
+      {
+        profile_id: 'rider-busy',
+        pilot_area_code: 'ilorin_pilot',
+        approval_status: 'approved',
+        verification_status: 'verified',
+        legacy_verification_review_required: false,
+        contact_verified_at: '2026-05-01T10:00:00Z',
+        identity_verified_at: '2026-05-01T10:00:00Z',
+        eligibility_verified_at: '2026-05-01T10:00:00Z',
+        availability_status: 'free',
+        free_expires_at: '2026-06-01T12:30:00Z',
+        current_latitude: 8.5,
+        current_longitude: 4.5,
+        location_updated_at: '2026-06-01T11:59:00Z',
+        location_zone_id: 'zone-tanke',
+        requires_fresh_location_for_free: false,
+        profiles: { account_status: 'active' },
+      },
+    ],
+  });
+
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.candidates.length, 3);
+  assert.equal(loaded.candidates[0].accountStatus, 'suspended');
+  assert.equal(loaded.candidates[1].locationZoneId, null);
+  assert.equal(loaded.candidates[2].hasActiveTrip, true);
+
+  // None of those 3 should pass eligibility
+  const now = Date.parse('2026-06-01T12:00:00.000Z');
+  for (const c of loaded.candidates) {
+    assert.equal(
+      evaluateRiderMatchingEligibility(c, 'ilorin_pilot', now).eligible,
+      false
+    );
+  }
+});
+
+test('Unit (Remediation): Canonical Rider Availability contract parses GET, POST, and location auto-offline responses consistently', () => {
+  const autoOfflineSnapshot = buildRiderAvailabilityResponse({
+    availabilityStatus: 'offline',
+    isOnline: false,
+    freeExpiresAt: null,
+    locationUpdatedAt: '2026-06-01T12:00:00.000Z',
+    locationZoneId: null,
+    zoneName: null,
+    inServiceArea: false,
+    locationStale: false,
+    requiresFreshLocationForFree: false,
+    expiredReason: 'outside_service_area',
+    autoMarkedUnavailable: true,
+    freeDurationMinutes: 30,
+    locationStaleMinutes: 10,
+  });
+
+  // Both nested availability and top-level aliases match
+  assert.equal(autoOfflineSnapshot.availability.availabilityStatus, 'offline');
+  assert.equal(autoOfflineSnapshot.availabilityStatus, 'offline');
+  assert.equal(autoOfflineSnapshot.autoMarkedUnavailable, true);
+  assert.equal(autoOfflineSnapshot.expiredReason, 'outside_service_area');
+
+  const parsedNested = parseRiderAvailabilityFromPayload(autoOfflineSnapshot);
+  assert.ok(parsedNested);
+  assert.equal(parsedNested.availabilityStatus, 'offline');
+  assert.equal(parsedNested.autoMarkedUnavailable, true);
+  assert.equal(parsedNested.expiredReason, 'outside_service_area');
+
+  // Top-level-only payload also parses cleanly
+  const parsedFlat = parseRiderAvailabilityFromPayload({
+    availabilityStatus: 'free',
+    isOnline: true,
+    freeExpiresAt: '2026-06-01T12:30:00.000Z',
+    locationUpdatedAt: '2026-06-01T12:00:00.000Z',
+    locationZoneId: 'zone-tanke',
+    zoneName: 'Tanke',
+    inServiceArea: true,
+    locationStale: false,
+    requiresFreshLocationForFree: false,
+    expiredReason: null,
+    autoMarkedUnavailable: false,
+    freeDurationMinutes: 30,
+    locationStaleMinutes: 10,
+  });
+  assert.ok(parsedFlat);
+  assert.equal(parsedFlat.availabilityStatus, 'free');
+  assert.equal(parsedFlat.zoneName, 'Tanke');
+
+  // Malformed payloads fail cleanly to null
+  assert.equal(parseRiderAvailabilityFromPayload(null), null);
+  assert.equal(parseRiderAvailabilityFromPayload({ error: 'failed' }), null);
+  assert.equal(
+    parseRiderAvailabilityFromPayload({ availabilityStatus: 'bogus' }),
+    null
+  );
+});
+
+// ============================================================================
+// 5. REMEDIATION CONCURRENCY & ATOMIC STAGE-DISPATCH SIMULATIONS
+// ============================================================================
+
+/**
+ * Deterministic in-memory mirror of Migration 0015's atomic stage-dispatch
+ * claim table (`ride_request_stage_dispatches`) and stale-claim recovery.
+ */
+class AtomicStageDispatchSimulator {
+  private claims = new Map<
+    string,
+    { status: 'claimed' | 'dispatched'; claimedAtMs: number; notifiedCount: number }
+  >();
+  private notifiedRiders = new Map<string, Set<string>>();
+
+  claimStage(
+    requestId: string,
+    stage: number,
+    nowMs: number,
+    staleClaimSeconds = 45
+  ): boolean {
+    const key = `${requestId}:${stage}`;
+    const existing = this.claims.get(key);
+    if (!existing) {
+      this.claims.set(key, { status: 'claimed', claimedAtMs: nowMs, notifiedCount: 0 });
+      return true;
+    }
+    if (existing.status === 'dispatched') {
+      return false;
+    }
+    if (nowMs - existing.claimedAtMs >= staleClaimSeconds * 1000) {
+      this.claims.set(key, { status: 'claimed', claimedAtMs: nowMs, notifiedCount: 0 });
+      return true;
+    }
+    return false;
+  }
+
+  completeStage(requestId: string, stage: number, riderIds: string[]): number {
+    const key = `${requestId}:${stage}`;
+    const set = this.notifiedRiders.get(requestId) ?? new Set<string>();
+    let inserted = 0;
+    for (const riderId of riderIds) {
+      if (!set.has(riderId)) {
+        set.add(riderId);
+        inserted += 1;
+      }
+    }
+    this.notifiedRiders.set(requestId, set);
+    const existing = this.claims.get(key);
+    if (existing) {
+      existing.status = 'dispatched';
+      existing.notifiedCount = inserted;
+    }
+    return inserted;
+  }
+
+  getNotifiedCount(requestId: string): number {
+    return this.notifiedRiders.get(requestId)?.size ?? 0;
+  }
+}
+
+test('Simulation (Remediation): Atomic stage-dispatch lock guarantees one batch per (request, stage) under racing callers and supports stale-claim recovery', () => {
+  const lockSim = new AtomicStageDispatchSimulator();
+  const t0 = Date.parse('2026-06-01T12:00:00.000Z');
+
+  // 5 concurrent workers race to dispatch Stage 1 for req-race
+  const claimResults = Array.from({ length: 5 }, () =>
+    lockSim.claimStage('req-race', 1, t0)
+  );
+  assert.equal(claimResults.filter(Boolean).length, 1);
+
+  // Winner dispatches 5 riders and completes stage 1
+  const insertedStage1 = lockSim.completeStage('req-race', 1, [
+    'r1',
+    'r2',
+    'r3',
+    'r4',
+    'r5',
+  ]);
+  assert.equal(insertedStage1, 5);
+
+  // Late retries for Stage 1 MUST be blocked even after stale timeout
+  assert.equal(lockSim.claimStage('req-race', 1, t0 + 120_000), false);
+
+  // Stage 2 can be claimed once at t+60s, and a crashed worker's claim recovers after 45s
+  assert.equal(lockSim.claimStage('req-race', 2, t0 + 60_000), true);
+  // Before 45s stale window, second worker is blocked
+  assert.equal(lockSim.claimStage('req-race', 2, t0 + 90_000), false);
+  // At 45s stale window without completion, recovery worker acquires Stage 2
+  assert.equal(lockSim.claimStage('req-race', 2, t0 + 105_000), true);
+  const insertedStage2 = lockSim.completeStage('req-race', 2, ['r6', 'r7', 'r8']);
+  assert.equal(insertedStage2, 3);
+  assert.equal(lockSim.getNotifiedCount('req-race'), 8);
+});
+
+test('Simulation (Remediation): Single rider racing two different ride requests simultaneously can only win one', () => {
+  const sim = new AtomicMarketplaceSimulator();
+  sim.riders.set('rider-solo', {
+    id: 'rider-solo',
+    availabilityStatus: 'free',
+    isOnline: true,
+    requiresFreshLocationForFree: false,
+  });
+
+  for (const id of ['req-a', 'req-b']) {
+    sim.requests.set(id, {
+      id,
+      customerId: id === 'req-a' ? 'cust-a' : 'cust-b',
+      status: 'open',
+      proposedFareNgn: 400,
+      agreedFareNgn: null,
+      matchedRiderId: null,
+      createdAtIso: '2026-06-01T12:00:00Z',
+      expiresAtIso: '2026-06-01T12:03:00Z',
+      matchingStage: 1,
+      searchRadiusMeters: 1000,
+      arrivedAt: null,
+    });
+    sim.notifications.push({
+      requestId: id,
+      riderId: 'rider-solo',
+      status: 'pending',
+    });
+  }
+
+  const first = sim.riderAcceptOriginal('req-a', 'rider-solo');
+  const second = sim.riderAcceptOriginal('req-b', 'rider-solo');
+
+  assert.deepEqual(first, { ok: true });
+  assert.deepEqual(second, { ok: false, code: 409 });
+  assert.equal(sim.requests.get('req-a')!.matchedRiderId, 'rider-solo');
+  assert.equal(sim.requests.get('req-b')!.matchedRiderId, null);
+  assert.equal(sim.requests.get('req-b')!.status, 'open');
+  assert.equal(sim.riders.get('rider-solo')!.availabilityStatus, 'busy');
+});
+
+test('Simulation (Remediation): Rider whose notification was declined or expired cannot accept, and post-trip offline state blocks matching until fresh GPS', () => {
+  const sim = new AtomicMarketplaceSimulator();
+  sim.riders.set('rider-1', {
+    id: 'rider-1',
+    availabilityStatus: 'free',
+    isOnline: true,
+    requiresFreshLocationForFree: false,
+  });
+  sim.requests.set('req-x', {
+    id: 'req-x',
+    customerId: 'cust-1',
+    status: 'open',
+    proposedFareNgn: 400,
+    agreedFareNgn: null,
+    matchedRiderId: null,
+    createdAtIso: '2026-06-01T12:00:00Z',
+    expiresAtIso: '2026-06-01T12:03:00Z',
+    matchingStage: 1,
+    searchRadiusMeters: 1000,
+    arrivedAt: null,
+  });
+  sim.notifications.push({
+    requestId: 'req-x',
+    riderId: 'rider-1',
+    status: 'declined',
+  });
+
+  assert.deepEqual(sim.riderAcceptOriginal('req-x', 'rider-1'), {
+    ok: false,
+    code: 403,
+  });
+
+  // Post-trip rider is offline (requires_fresh_location_for_free = true in DB) -> excluded from matching
+  const postTripCandidate = makeEligibleRider({
+    availabilityStatus: 'offline',
+  });
+  const res = evaluateRiderMatchingEligibility(
+    postTripCandidate,
+    'ilorin_pilot',
+    Date.parse('2026-06-01T12:00:00.000Z')
+  );
+  assert.equal(res.eligible, false);
+  assert.equal(res.reason, 'not_free');
+});
+
+// ============================================================================
+// 6. STATIC POSTGRESQL MIGRATION 0015 & CODE SECURITY VERIFICATION
+//    (NOTE: Static SQL/source assertions ONLY — NOT a substitute for running
+//     migrations 0013-0015 against a live isolated PostgreSQL / Supabase DB.)
+// ============================================================================
+
+test('Security Static Verification: Migration 0015 enforces PostgreSQL geometry validation, verification hardening, single active customer request, pre-agreement privacy, atomic dispatch lock, and problem-report column privileges', () => {
+  const sql0015Path = path.join(
+    ROOT,
+    'supabase/migrations/0015_stage2_stage3_security_remediation.sql'
+  );
+  assert.ok(fs.existsSync(sql0015Path), 'Migration 0015 must exist');
+  const sql0015 = fs.readFileSync(sql0015Path, 'utf8');
+
+  // 3.A Authoritative PostgreSQL GeoJSON geometry engine & ignored client zone/boolean claims
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION app_private\.is_point_in_geojson_polygon/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION app_private\.resolve_active_zone_for_point/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.set_rider_availability[\s\S]*?resolve_active_zone_for_point/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.refresh_rider_location[\s\S]*?resolve_active_zone_for_point/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.get_my_rider_availability/);
+
+  // 3.B Coordinate-based customer pickup polygon verification & fare-guidance DB rule
+  assert.match(sql0015, /require_fare_guidance_for_request/);
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION app_private\.validate_ride_request_insert[\s\S]*?is_point_in_geojson_polygon/
+  );
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION app_private\.validate_ride_request_insert[\s\S]*?require_fare_guidance_for_request/
+  );
+
+  // 3.C Database-enforced pre-agreement pickup privacy:
+  //     RLS policy restricted to post-agreement matched rides + narrowly scoped RPC without exact coords/notes/customer PII
+  assert.match(
+    sql0015,
+    /CREATE POLICY "ride_requests_rider_select_authorized"[\s\S]*?matched_rider_id = auth\.uid\(\)[\s\S]*?'agreed'[\s\S]*?'rider_en_route'[\s\S]*?'in_progress'[\s\S]*?'completed'[\s\S]*?'cancelled'/
+  );
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.get_rider_incoming_requests/);
+  const incomingRpcMatch = sql0015.match(
+    /CREATE OR REPLACE FUNCTION public\.get_rider_incoming_requests[\s\S]*?\$\$;/
+  );
+  assert.ok(incomingRpcMatch, 'get_rider_incoming_requests function body must exist');
+  const incomingRpcBody = incomingRpcMatch[0];
+  assert.doesNotMatch(incomingRpcBody, /\bpickup_latitude\b/);
+  assert.doesNotMatch(incomingRpcBody, /\bpickup_longitude\b/);
+  assert.doesNotMatch(incomingRpcBody, /\bpickup_accuracy_m\b/);
+  assert.doesNotMatch(incomingRpcBody, /\bpickup_note\b/);
+  assert.doesNotMatch(incomingRpcBody, /\bpickup_landmark_id\b/);
+
+  // 3.D Completed operational verification (no legacy exemption) + live eligibility revalidation
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION app_private\.is_rider_verified_and_approved/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION app_private\.assert_rider_live_marketplace_eligibility/);
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION app_private\.is_approved_rider[\s\S]*?is_rider_verified_and_approved/
+  );
+  // Ensure is_rider_verified_and_approved enforces legacy_verification_review_required = FALSE and all 3 timestamps
+  const verifiedFnMatch = sql0015.match(
+    /CREATE OR REPLACE FUNCTION app_private\.is_rider_verified_and_approved[\s\S]*?\$\$;/
+  );
+  assert.ok(verifiedFnMatch);
+  assert.match(verifiedFnMatch[0], /legacy_verification_review_required\s*=\s*FALSE/);
+  assert.match(verifiedFnMatch[0], /contact_verified_at\s+IS\s+NOT\s+NULL/);
+  assert.match(verifiedFnMatch[0], /identity_verified_at\s+IS\s+NOT\s+NULL/);
+  assert.match(verifiedFnMatch[0], /eligibility_verified_at\s+IS\s+NOT\s+NULL/);
+
+  // 3.E Column-level privileges on trip_problem_reports & atomic audited admin RPCs
+  assert.match(sql0015, /REVOKE ALL ON TABLE public\.trip_problem_reports FROM PUBLIC, anon, authenticated/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.admin_list_trip_problem_reports/);
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION public\.admin_update_trip_problem_report[\s\S]*?INSERT INTO public\.admin_audit_logs/
+  );
+
+  // 4. Consistent FOR UPDATE locking & live eligibility in negotiation/acceptance RPCs
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION public\.rider_accept_ride_request[\s\S]*?assert_rider_live_marketplace_eligibility/
+  );
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION public\.submit_rider_counteroffer[\s\S]*?assert_rider_live_marketplace_eligibility/
+  );
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION public\.accept_ride_offer[\s\S]*?assert_rider_live_marketplace_eligibility/
+  );
+
+  // 5.A Atomic stage-dispatch claim table & RPCs
+  assert.match(sql0015, /CREATE TABLE IF NOT EXISTS public\.ride_request_stage_dispatches/);
+  assert.match(sql0015, /ALTER TABLE public\.ride_request_stage_dispatches FORCE ROW LEVEL SECURITY/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.claim_matching_stage_dispatch/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.complete_matching_stage_dispatch/);
+
+  // 7. Single active request per customer partial unique index with non-destructive pre-check
+  assert.match(sql0015, /uq_ride_requests_one_active_per_customer/);
+  assert.match(sql0015, /RAISE EXCEPTION[\s\S]*?multiple active ride requests/i);
+});
+
+test('Security Static Verification: Server routes, views, and UI use hardened RPCs, canonical availability parser, and fare-guidance enforcement', () => {
+  const riderViews = fs.readFileSync(
+    path.join(ROOT, 'src/lib/marketplace/rider-views.ts'),
+    'utf8'
+  );
+  assert.match(riderViews, /rpc\('get_rider_incoming_requests'/);
+
+  const monitoring = fs.readFileSync(
+    path.join(ROOT, 'src/lib/admin/monitoring.ts'),
+    'utf8'
+  );
+  assert.match(monitoring, /rpc\('admin_list_trip_problem_reports'/);
+
+  const reportPatchRoute = fs.readFileSync(
+    path.join(ROOT, 'src/app/api/admin/monitoring/reports/[reportId]/route.ts'),
+    'utf8'
+  );
+  assert.match(reportPatchRoute, /rpc\(\s*'admin_update_trip_problem_report'/);
+
+  const dispatcher = fs.readFileSync(
+    path.join(ROOT, 'src/lib/marketplace/dispatcher.ts'),
+    'utf8'
+  );
+  assert.match(dispatcher, /rpc\(\s*'claim_matching_stage_dispatch'/);
+  assert.match(dispatcher, /rpc\(\s*'complete_matching_stage_dispatch'/);
+  assert.match(dispatcher, /loadAuthoritativeMarketplaceConfig/);
+
+  const riderShell = fs.readFileSync(
+    path.join(ROOT, 'src/components/shells/RiderShell.tsx'),
+    'utf8'
+  );
+  assert.match(riderShell, /parseRiderAvailabilityFromPayload/);
+  assert.match(riderShell, /!initialState\.legacyVerificationReviewRequired/);
+
+  const customerFlow = fs.readFileSync(
+    path.join(ROOT, 'src/components/customer/CustomerDiscoveryFlow.tsx'),
+    'utf8'
+  );
+  assert.match(customerFlow, /destinationLandmarkId:/);
+  assert.match(customerFlow, /fareGuidanceRequired/);
+
+  const serverAuth = fs.readFileSync(
+    path.join(ROOT, 'src/lib/auth/server-auth.ts'),
+    'utf8'
+  );
+  assert.match(serverAuth, /export function isRiderOperationallyVerified/);
+
+  // Housekeeping: prompt asset must NOT remain inside public/, and *.tsbuildinfo must be gitignored
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'public/assets')),
+    false,
+    'public/assets prompt artifact must not be publicly served'
+  );
+  const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8');
+  assert.match(
+    gitignore,
+    /^\*\.tsbuildinfo$/m,
+    '.gitignore must ignore *.tsbuildinfo build artifacts'
+  );
+  assert.ok(
+    fs.existsSync(path.join(ROOT, '.github/workflows/ci.yml')),
+    'CI workflow must exist'
+  );
+});
+

@@ -11,6 +11,23 @@ import {
   isActiveAdminActor,
   isApprovedRiderActor,
 } from '@/lib/auth/access-control';
+import { hasCompletedOperationalVerification } from '@/lib/marketplace/matching';
+
+export function isRiderOperationallyVerified(
+  rider: RiderRecord | null | undefined
+): boolean {
+  if (!rider) return false;
+  return hasCompletedOperationalVerification({
+    approvalStatus: rider.approval_status,
+    verificationStatus: rider.verification_status,
+    legacyVerificationReviewRequired: Boolean(
+      rider.legacy_verification_review_required
+    ),
+    contactVerifiedAt: rider.contact_verified_at,
+    identityVerifiedAt: rider.identity_verified_at,
+    eligibilityVerifiedAt: rider.eligibility_verified_at,
+  });
+}
 
 export interface ServerAuthContext {
   dbConfigured: boolean;
@@ -191,11 +208,16 @@ export async function requireRiderSession(options?: {
       message: 'Forbidden: active rider account is required.',
     };
   }
-  if (options?.requireApproved && !isApprovedRiderActor(context.actor)) {
+  if (
+    options?.requireApproved &&
+    (!isApprovedRiderActor(context.actor) ||
+      !isRiderOperationallyVerified(context.rider))
+  ) {
     return {
       ok: false,
       status: 403,
-      message: 'Forbidden: rider account is pending administrator approval.',
+      message:
+        'Forbidden: rider account requires administrator approval and completed operational verification.',
     };
   }
   return { ok: true, context };

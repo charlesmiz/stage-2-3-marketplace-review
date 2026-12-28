@@ -2,18 +2,19 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { requireRiderSession } from '@/lib/auth/server-auth';
 import { verifyMutationOrigin } from '@/lib/auth/csrf';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { loadAuthoritativeMarketplaceConfig } from '@/lib/marketplace/config';
+import { isValidCoordinatePair } from '@/lib/marketplace/geo';
 import {
-  isValidCoordinatePair,
-  resolveActiveZoneForPoint,
-} from '@/lib/marketplace/geo';
-import type { ZoneRecord } from '@/types/database';
+  buildRiderAvailabilityResponse,
+  type RiderAvailabilitySnapshot,
+} from '@/lib/marketplace/rider-availability';
+import type { RiderAvailabilityStatus, ZoneRecord } from '@/types/database';
 
 /**
  * POST /api/rider/location
- * Foreground GPS refresh endpoint called while the approved rider app is open
- * (every 60–120 seconds when Free, or manually on demand). Validates against
- * active `public.zones` polygons and auto-marks the rider unavailable if outside
- * service coverage.
+ * Foreground GPS refresh endpoint called while the approved & verified rider app
+ * is open. PostgreSQL authoritatively verifies active `public.zones` polygon
+ * containment and auto-marks a Free rider Offline if outside active coverage.
  */
 export async function POST(request: NextRequest) {
   if (!verifyMutationOrigin(request)) {
@@ -79,48 +80,62 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { data: zones } = await supabase
-    .from('zones')
-    .select('id, pilot_area_code, code, name, boundary_geojson, is_active')
-    .eq('is_active', true)
-    .eq('pilot_area_code', rider.pilot_area_code);
+  // PostgreSQL independently computes authoritative zone containment from lat/lng
+  const [rpcRes, config, zonesRes] = await Promise.all([
+    supabase.rpc('refresh_rider_location', {
+      p_latitude: lat,
+      p_longitude: lng,
+      p_accuracy_m: accuracyM,
+      p_zone_id: null,
+      p_in_service_area: false,
+    }),
+    loadAuthoritativeMarketplaceConfig(supabase),
+    supabase
+      .from('zones')
+      .select('id, name')
+      .eq('is_active', true)
+      .eq('pilot_area_code', rider.pilot_area_code),
+  ]);
 
-  const matchedZone = resolveActiveZoneForPoint(
-    { latitude: lat, longitude: lng },
-    (zones ?? []) as Pick<
-      ZoneRecord,
-      'id' | 'pilot_area_code' | 'code' | 'name' | 'boundary_geojson' | 'is_active'
-    >[],
-    rider.pilot_area_code
-  );
-
-  const { data, error } = await supabase.rpc('refresh_rider_location', {
-    p_latitude: lat,
-    p_longitude: lng,
-    p_accuracy_m: accuracyM,
-    p_zone_id: matchedZone?.id ?? null,
-    p_in_service_area: Boolean(matchedZone),
-  });
-
-  if (error) {
+  if (rpcRes.error) {
     return NextResponse.json(
-      { error: error.message },
-      { status: error.code === '42501' ? 403 : 400 }
+      { error: rpcRes.error.message },
+      { status: rpcRes.error.code === '42501' ? 403 : 400 }
     );
   }
 
-  const row = Array.isArray(data) ? data[0] : data;
-  return NextResponse.json(
-    {
-      availabilityStatus: row?.availability_status ?? 'offline',
-      isOnline: Boolean(row?.is_online),
-      freeExpiresAt: row?.free_expires_at ?? null,
-      locationUpdatedAt: row?.location_updated_at ?? null,
-      locationZoneId: row?.location_zone_id ?? null,
-      zoneName: matchedZone?.name ?? null,
-      inServiceArea: Boolean(matchedZone),
-      autoMarkedUnavailable: Boolean(row?.auto_marked_unavailable),
-    },
-    { status: 200 }
-  );
+  const row = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+  const resolvedZoneId = (row?.location_zone_id as string | null) ?? null;
+  const zones = (zonesRes.data ?? []) as Pick<ZoneRecord, 'id' | 'name'>[];
+  const resolvedZone = resolvedZoneId
+    ? zones.find((z) => z.id === resolvedZoneId) ?? null
+    : null;
+  const inServiceArea = Boolean(resolvedZoneId);
+  const autoMarkedUnavailable = Boolean(row?.auto_marked_unavailable);
+
+  const snapshot: RiderAvailabilitySnapshot = {
+    availabilityStatus: (row?.availability_status ?? 'offline') as RiderAvailabilityStatus,
+    isOnline: Boolean(row?.is_online),
+    freeExpiresAt: (row?.free_expires_at as string | null) ?? null,
+    locationUpdatedAt: (row?.location_updated_at as string | null) ?? null,
+    locationZoneId: resolvedZoneId,
+    zoneName: resolvedZone?.name ?? null,
+    inServiceArea,
+    locationStale: false,
+    requiresFreshLocationForFree: !inServiceArea
+      ? Boolean(rider.requires_fresh_location_for_free)
+      : false,
+    expiredReason: autoMarkedUnavailable
+      ? inServiceArea
+        ? `${config.riderFreeDurationMinutes}-minute Free window expired. Renew Free manually.`
+        : 'Moved outside active ZOGBEM service zones. Marked Offline automatically.'
+      : null,
+    autoMarkedUnavailable,
+    freeDurationMinutes: config.riderFreeDurationMinutes,
+    locationStaleMinutes: config.riderLocationStaleMinutes,
+  };
+
+  return NextResponse.json(buildRiderAvailabilityResponse(snapshot), {
+    status: 200,
+  });
 }

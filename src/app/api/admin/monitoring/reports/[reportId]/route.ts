@@ -6,7 +6,8 @@ import type { TripProblemReportStatus } from '@/types/database';
 
 /**
  * PATCH /api/admin/monitoring/reports/[reportId]
- * Updates problem report review status and administrator notes with audit log.
+ * Atomically updates a trip problem report and inserts an immutable
+ * admin_audit_logs record via `public.admin_update_trip_problem_report()`.
  */
 export async function PATCH(
   request: NextRequest,
@@ -22,14 +23,6 @@ export async function PATCH(
   const auth = await requireAdminSession();
   if (!auth.ok) {
     return NextResponse.json({ error: auth.message }, { status: auth.status });
-  }
-
-  const adminId = auth.context.profile?.id;
-  if (!adminId) {
-    return NextResponse.json(
-      { error: 'Verified administrator profile is required.' },
-      { status: 403 }
-    );
   }
 
   let body: unknown;
@@ -72,47 +65,39 @@ export async function PATCH(
     );
   }
 
-  const { data: existing } = await supabase
-    .from('trip_problem_reports')
-    .select('id, status, admin_notes')
-    .eq('id', reportId)
-    .maybeSingle();
+  const { data, error } = await supabase.rpc(
+    'admin_update_trip_problem_report',
+    {
+      p_report_id: reportId,
+      p_status: status,
+      p_admin_notes: adminNotes,
+      p_ip_hash: null,
+    }
+  );
 
-  if (!existing) {
+  if (error) {
+    const httpStatus =
+      error.code === 'P0002'
+        ? 404
+        : error.code === '42501'
+          ? 403
+          : 400;
+    return NextResponse.json({ error: error.message }, { status: httpStatus });
+  }
+
+  const updated = Array.isArray(data) ? data[0] : data;
+  if (!updated) {
     return NextResponse.json(
-      { error: 'Problem report not found.' },
-      { status: 404 }
+      { error: 'Unable to update problem report.' },
+      { status: 500 }
     );
   }
 
-  const { data: updated, error } = await supabase
-    .from('trip_problem_reports')
-    .update({
-      status,
-      admin_notes: adminNotes,
-      resolved_by_admin_id: status === 'resolved' ? adminId : null,
-      resolved_at: status === 'resolved' ? new Date().toISOString() : null,
-    })
-    .eq('id', reportId)
-    .select('*')
-    .single();
-
-  if (error || !updated) {
-    return NextResponse.json(
-      { error: error?.message || 'Unable to update problem report.' },
-      { status: 400 }
-    );
-  }
-
-  await supabase.from('admin_audit_logs').insert({
-    admin_user_id: adminId,
-    action: 'problem_report_updated',
-    target_table: 'trip_problem_reports',
-    target_id: reportId,
-    before_state: { status: existing.status },
-    after_state: { status: updated.status },
-    reason: adminNotes ?? `Marked report as ${status}.`,
-  });
-
-  return NextResponse.json({ report: updated }, { status: 200 });
+  return NextResponse.json(
+    {
+      report: updated,
+      auditLogId: updated.audit_log_id ?? null,
+    },
+    { status: 200 }
+  );
 }

@@ -2,20 +2,42 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { requireRiderSession } from '@/lib/auth/server-auth';
 import { verifyMutationOrigin } from '@/lib/auth/csrf';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { loadAuthoritativeMarketplaceConfig } from '@/lib/marketplace/config';
 import {
   isValidCoordinatePair,
   resolveActiveZoneForPoint,
 } from '@/lib/marketplace/geo';
+import { isRiderLocationStale } from '@/lib/marketplace/matching';
 import {
-  isRiderFreeExpired,
-  isRiderLocationStale,
-} from '@/lib/marketplace/matching';
+  buildRiderAvailabilityResponse,
+  type RiderAvailabilitySnapshot,
+} from '@/lib/marketplace/rider-availability';
 import type { RiderAvailabilityStatus, ZoneRecord } from '@/types/database';
+
+function formatExpiredReason(
+  code: string | null | undefined,
+  freeMinutes: number,
+  staleMinutes: number
+): string | null {
+  switch (code) {
+    case 'free_window_expired':
+      return `${freeMinutes}-minute Free window expired. Confirm GPS and renew manually.`;
+    case 'stale_location':
+      return `GPS signal exceeded ${staleMinutes}-minute freshness limit. Refresh location to go Free.`;
+    case 'outside_service_zone':
+      return 'Your last recorded GPS location is outside an active ZOGBEM service zone.';
+    case 'verification_required':
+      return 'Completed rider operational verification is required before going Free.';
+    default:
+      return null;
+  }
+}
 
 /**
  * GET /api/rider/availability
- * Returns the approved rider's authoritative server-time availability status,
- * 30-minute expiry timestamp, and foreground GPS freshness metadata.
+ * Returns the approved & verified rider's authoritative server-time availability
+ * status via `public.get_my_rider_availability()`, enforcing app_config Free expiry,
+ * GPS staleness, and active service-zone containment atomically in PostgreSQL.
  */
 export async function GET() {
   const auth = await requireRiderSession({ requireApproved: true });
@@ -23,72 +45,64 @@ export async function GET() {
     return NextResponse.json({ error: auth.message }, { status: auth.status });
   }
 
-  const rider = auth.context.rider;
-  if (!rider) {
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
     return NextResponse.json(
-      { error: 'Rider profile not found.' },
+      { error: 'Supabase client is unavailable.' },
+      { status: 503 }
+    );
+  }
+
+  const { data, error } = await supabase.rpc('get_my_rider_availability');
+  if (error) {
+    const status =
+      error.code === '42501' ? 403 : error.code === 'P0002' ? 404 : 400;
+    return NextResponse.json({ error: error.message }, { status });
+  }
+
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    return NextResponse.json(
+      { error: 'Rider availability record not found.' },
       { status: 404 }
     );
   }
 
-  const nowMs = Date.now();
-  const freeExpired =
-    rider.availability_status === 'free' &&
-    isRiderFreeExpired(rider.free_expires_at, nowMs);
-  const locationStale = isRiderLocationStale(rider.location_updated_at, nowMs);
-
-  // If the server clock shows Free has expired or GPS went stale, enforce offline cleanly
-  if (
-    rider.availability_status === 'free' &&
-    (freeExpired || locationStale)
-  ) {
-    const supabase = await createSupabaseServerClient();
-    if (supabase) {
-      await supabase.rpc('set_rider_availability', {
-        p_status: 'offline',
-      });
-    }
-    return NextResponse.json(
-      {
-        availabilityStatus: 'offline',
-        isOnline: false,
-        freeExpiresAt: null,
-        locationUpdatedAt: rider.location_updated_at,
-        locationZoneId: rider.location_zone_id,
-        locationStale,
-        requiresFreshLocationForFree: Boolean(
-          rider.requires_fresh_location_for_free
-        ),
-        expiredReason: freeExpired
-          ? '30-minute Free window expired. Confirm GPS and renew manually.'
-          : 'GPS signal exceeded 10-minute freshness limit. Refresh location to go Free.',
-      },
-      { status: 200 }
-    );
-  }
-
-  return NextResponse.json(
-    {
-      availabilityStatus: rider.availability_status ?? (rider.is_online ? 'free' : 'offline'),
-      isOnline: Boolean(rider.is_online),
-      freeExpiresAt: rider.free_expires_at ?? null,
-      locationUpdatedAt: rider.location_updated_at ?? null,
-      locationZoneId: rider.location_zone_id ?? null,
-      locationStale,
-      requiresFreshLocationForFree: Boolean(
-        rider.requires_fresh_location_for_free
-      ),
-      expiredReason: null,
-    },
-    { status: 200 }
+  const freeMinutes = Number(row.free_duration_minutes ?? 30);
+  const staleMinutes = Number(row.location_stale_minutes ?? 10);
+  const expiredReason = formatExpiredReason(
+    row.expired_reason as string | null,
+    freeMinutes,
+    staleMinutes
   );
+
+  const snapshot: RiderAvailabilitySnapshot = {
+    availabilityStatus: (row.availability_status ?? 'offline') as RiderAvailabilityStatus,
+    isOnline: Boolean(row.is_online),
+    freeExpiresAt: (row.free_expires_at as string | null) ?? null,
+    locationUpdatedAt: (row.location_updated_at as string | null) ?? null,
+    locationZoneId: (row.location_zone_id as string | null) ?? null,
+    zoneName: (row.zone_name as string | null) ?? null,
+    inServiceArea: Boolean(row.in_service_area),
+    locationStale: Boolean(row.location_stale),
+    requiresFreshLocationForFree: Boolean(row.requires_fresh_location_for_free),
+    expiredReason,
+    autoMarkedUnavailable: Boolean(expiredReason),
+    freeDurationMinutes: freeMinutes,
+    locationStaleMinutes: staleMinutes,
+  };
+
+  return NextResponse.json(buildRiderAvailabilityResponse(snapshot), {
+    status: 200,
+  });
 }
 
 /**
  * POST /api/rider/availability
- * Updates an approved rider's availability (`offline` | `free` | `busy`) or
- * manually renews a 30-minute Free window via `public.set_rider_availability`.
- * Validates GPS coordinates against active `public.zones` polygons on the server.
+ * Updates an approved & verified rider's availability (`offline` | `free` | `busy`)
+ * via `public.set_rider_availability()`. The API provides early feedback, while
+ * PostgreSQL remains strictly authoritative over zone polygon validation, expiry,
+ * and eligibility (client zone/in_service_area flags are never trusted).
  */
 export async function POST(request: NextRequest) {
   if (!verifyMutationOrigin(request)) {
@@ -158,8 +172,20 @@ export async function POST(request: NextRequest) {
   let lat: number | null = null;
   let lng: number | null = null;
   let accuracyM: number | null = null;
-  let matchedZoneId: string | null = null;
-  let inServiceArea = false;
+
+  const [config, zonesRes] = await Promise.all([
+    loadAuthoritativeMarketplaceConfig(supabase),
+    supabase
+      .from('zones')
+      .select('id, pilot_area_code, code, name, boundary_geojson, is_active')
+      .eq('is_active', true)
+      .eq('pilot_area_code', rider.pilot_area_code),
+  ]);
+
+  const activeZones = (zonesRes.data ?? []) as Pick<
+    ZoneRecord,
+    'id' | 'pilot_area_code' | 'code' | 'name' | 'boundary_geojson' | 'is_active'
+  >[];
 
   if (hasCoords) {
     lat = Number(input.latitude);
@@ -179,25 +205,13 @@ export async function POST(request: NextRequest) {
       accuracyM = Number(input.accuracyMeters);
     }
 
-    const { data: zones } = await supabase
-      .from('zones')
-      .select('id, pilot_area_code, code, name, boundary_geojson, is_active')
-      .eq('is_active', true)
-      .eq('pilot_area_code', rider.pilot_area_code);
-
-    const matchedZone = resolveActiveZoneForPoint(
+    const earlyMatchedZone = resolveActiveZoneForPoint(
       { latitude: lat, longitude: lng },
-      (zones ?? []) as Pick<
-        ZoneRecord,
-        'id' | 'pilot_area_code' | 'code' | 'name' | 'boundary_geojson' | 'is_active'
-      >[],
+      activeZones,
       rider.pilot_area_code
     );
 
-    if (matchedZone) {
-      matchedZoneId = matchedZone.id;
-      inServiceArea = true;
-    } else if (targetStatus === 'free') {
+    if (!earlyMatchedZone && targetStatus === 'free') {
       return NextResponse.json(
         {
           error:
@@ -208,13 +222,14 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // PostgreSQL independently computes authoritative zone containment from lat/lng
   const { data, error } = await supabase.rpc('set_rider_availability', {
     p_status: targetStatus,
     p_latitude: lat,
     p_longitude: lng,
     p_accuracy_m: accuracyM,
-    p_zone_id: matchedZoneId,
-    p_in_service_area: inServiceArea,
+    p_zone_id: null,
+    p_in_service_area: false,
   });
 
   if (error) {
@@ -228,17 +243,33 @@ export async function POST(request: NextRequest) {
   }
 
   const row = Array.isArray(data) ? data[0] : data;
-  return NextResponse.json(
-    {
-      availabilityStatus: row?.availability_status ?? targetStatus,
-      isOnline: Boolean(row?.is_online),
-      freeExpiresAt: row?.free_expires_at ?? null,
-      locationUpdatedAt: row?.location_updated_at ?? null,
-      locationZoneId: row?.location_zone_id ?? null,
-      requiresFreshLocationForFree: Boolean(
-        row?.requires_fresh_location_for_free
-      ),
-    },
-    { status: 200 }
-  );
+  const resolvedZoneId = (row?.location_zone_id as string | null) ?? null;
+  const resolvedZone = resolvedZoneId
+    ? activeZones.find((z) => z.id === resolvedZoneId) ?? null
+    : null;
+  const locationUpdatedAt = (row?.location_updated_at as string | null) ?? null;
+
+  const snapshot: RiderAvailabilitySnapshot = {
+    availabilityStatus: (row?.availability_status ?? targetStatus) as RiderAvailabilityStatus,
+    isOnline: Boolean(row?.is_online),
+    freeExpiresAt: (row?.free_expires_at as string | null) ?? null,
+    locationUpdatedAt,
+    locationZoneId: resolvedZoneId,
+    zoneName: resolvedZone?.name ?? null,
+    inServiceArea: Boolean(resolvedZoneId),
+    locationStale: isRiderLocationStale(
+      locationUpdatedAt,
+      Date.now(),
+      config.riderLocationStaleMinutes
+    ),
+    requiresFreshLocationForFree: Boolean(row?.requires_fresh_location_for_free),
+    expiredReason: null,
+    autoMarkedUnavailable: false,
+    freeDurationMinutes: config.riderFreeDurationMinutes,
+    locationStaleMinutes: config.riderLocationStaleMinutes,
+  };
+
+  return NextResponse.json(buildRiderAvailabilityResponse(snapshot), {
+    status: 200,
+  });
 }
