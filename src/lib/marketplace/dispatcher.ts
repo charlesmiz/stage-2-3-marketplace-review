@@ -331,7 +331,7 @@ export async function dispatchMatchingBatchForRequest(
     };
   }
 
-  // Atomic one-batch-per-stage lock in PostgreSQL
+  // Atomic one-batch-per-stage lock with fenced ownership token in PostgreSQL
   const { data: claimData, error: claimError } = await admin.rpc(
     'claim_matching_stage_dispatch',
     {
@@ -343,7 +343,12 @@ export async function dispatchMatchingBatchForRequest(
   );
 
   const claimRow = Array.isArray(claimData) ? claimData[0] : claimData;
-  if (claimError || !claimRow?.claimed) {
+  const claimToken =
+    typeof claimRow?.claim_token === 'string' && claimRow.claim_token.length > 0
+      ? (claimRow.claim_token as string)
+      : null;
+
+  if (claimError || !claimRow?.claimed || !claimToken) {
     return {
       rideRequestId,
       stage: stageInfo.stage,
@@ -356,6 +361,8 @@ export async function dispatchMatchingBatchForRequest(
   }
 
   let insertedCount = 0;
+  let insertedRiderIds: string[] = [];
+  let claimLost = false;
   try {
     const [candidateLoad, existingNotifRes] = await Promise.all([
       loadMatchingCandidates(request.pilot_area_code as string),
@@ -369,6 +376,7 @@ export async function dispatchMatchingBatchForRequest(
       await admin.rpc('complete_matching_stage_dispatch', {
         p_ride_request_id: rideRequestId,
         p_matching_stage: stageInfo.stage,
+        p_claim_token: claimToken,
         p_notified_count: 0,
         p_failed: true,
       });
@@ -399,36 +407,73 @@ export async function dispatchMatchingBatchForRequest(
     });
 
     if (selected.length > 0) {
-      const rows = selected.map((match) => ({
-        ride_request_id: rideRequestId,
+      const notificationsPayload = selected.map((match) => ({
         rider_id: match.riderId,
-        status: 'sent' as const,
         distance_km: match.approxDistanceKm,
-        matching_stage: stageInfo.stage,
-        search_radius_m: stageInfo.radiusMeters,
         sent_at: nowIso,
         expires_at: request.expires_at as string,
       }));
 
-      const { error: upsertError } = await admin
-        .from('request_notifications')
-        .upsert(rows, {
-          onConflict: 'ride_request_id,rider_id',
-          ignoreDuplicates: true,
-        });
+      // Fenced write in PostgreSQL: rejects stale workers whose claim_token was
+      // invalidated by reclamation and enforces the per-stage batch cap.
+      const { data: writeData, error: writeError } = await admin.rpc(
+        'write_matching_stage_notifications',
+        {
+          p_ride_request_id: rideRequestId,
+          p_matching_stage: stageInfo.stage,
+          p_claim_token: claimToken,
+          p_search_radius_m: stageInfo.radiusMeters,
+          p_notifications: notificationsPayload,
+          p_max_batch_size: config.matchingBatchSize,
+        }
+      );
 
-      if (upsertError) {
-        throw upsertError;
+      if (writeError) {
+        throw writeError;
       }
-      insertedCount = selected.length;
+
+      const writeRow = Array.isArray(writeData) ? writeData[0] : writeData;
+      if (!writeRow?.applied) {
+        claimLost = true;
+        return {
+          rideRequestId,
+          stage: stageInfo.stage,
+          radiusMeters: stageInfo.radiusMeters,
+          notifiedCount: 0,
+          notifiedRiderIds: [],
+          expired: false,
+          stageAlreadyDispatched: true,
+        };
+      }
+
+      insertedCount = Number(writeRow.inserted_count ?? 0);
+      insertedRiderIds = Array.isArray(writeRow.notified_rider_ids)
+        ? (writeRow.notified_rider_ids as string[])
+        : [];
     }
 
-    await admin.rpc('complete_matching_stage_dispatch', {
-      p_ride_request_id: rideRequestId,
-      p_matching_stage: stageInfo.stage,
-      p_notified_count: insertedCount,
-      p_failed: false,
-    });
+    const { data: completed } = await admin.rpc(
+      'complete_matching_stage_dispatch',
+      {
+        p_ride_request_id: rideRequestId,
+        p_matching_stage: stageInfo.stage,
+        p_claim_token: claimToken,
+        p_notified_count: insertedCount,
+        p_failed: false,
+      }
+    );
+
+    if (!completed) {
+      return {
+        rideRequestId,
+        stage: stageInfo.stage,
+        radiusMeters: stageInfo.radiusMeters,
+        notifiedCount: 0,
+        notifiedRiderIds: [],
+        expired: false,
+        stageAlreadyDispatched: true,
+      };
+    }
 
     const stageExpanded = Number(request.matching_stage ?? 1) < stageInfo.stage;
     await admin.from('events').insert({
@@ -451,23 +496,26 @@ export async function dispatchMatchingBatchForRequest(
       stage: stageInfo.stage,
       radiusMeters: stageInfo.radiusMeters,
       notifiedCount: insertedCount,
-      notifiedRiderIds: selected.map((m) => m.riderId),
+      notifiedRiderIds: insertedRiderIds,
       expired: false,
     };
   } catch {
-    await admin.rpc('complete_matching_stage_dispatch', {
-      p_ride_request_id: rideRequestId,
-      p_matching_stage: stageInfo.stage,
-      p_notified_count: insertedCount,
-      p_failed: insertedCount === 0,
-    });
+    if (!claimLost) {
+      await admin.rpc('complete_matching_stage_dispatch', {
+        p_ride_request_id: rideRequestId,
+        p_matching_stage: stageInfo.stage,
+        p_claim_token: claimToken,
+        p_notified_count: insertedCount,
+        p_failed: insertedCount === 0,
+      });
+    }
 
     return {
       rideRequestId,
       stage: stageInfo.stage,
       radiusMeters: stageInfo.radiusMeters,
       notifiedCount: insertedCount,
-      notifiedRiderIds: [],
+      notifiedRiderIds: insertedRiderIds,
       expired: false,
     };
   }

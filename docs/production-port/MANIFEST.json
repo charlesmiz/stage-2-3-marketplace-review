@@ -5,6 +5,7 @@
   "productionInspectedSha": "eee7d398daffe512f538218d22ad9914eda08a0e",
   "stagingRepo": "charlesmiz/stage-2-3-marketplace-review",
   "stagingBaselineSha": "ddb1085eaaecf7e0e55ab95c531858ade470f774",
+  "stagingRemediationSha": "92eaaaae6944607ac6e6aac6aa0f0409572bac0f",
   "migrationsInOrder": [
     "supabase/migrations/0013_stage2_stage3_marketplace_schema.sql",
     "supabase/migrations/0014_stage2_stage3_marketplace_rpcs.sql",

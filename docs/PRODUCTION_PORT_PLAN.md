@@ -10,8 +10,8 @@
 | Repository | Branch / Ref | Inspected Commit SHA | Notes |
 | --- | --- | --- | --- |
 | **Production Reference** (`charlesmiz/Zogbem`) | `main` | `eee7d398daffe512f538218d22ad9914eda08a0e` | Latest inspected commit: `"fix(legal): add governing courts placeholder to legal config"`. Contains migrations `0001`–`0012` (141 tracked files). |
-| **Staging Baseline** (`charlesmiz/stage-2-3-marketplace-review`) | `main` | `ddb1085eaaecf7e0e55ab95c531858ade470f774` | Baseline before Stage 2 & Stage 3 security remediation work in this workspace. |
-| **Staging Remediation Workspace** (`/app/applet`) | Working tree (no `.git`) | *Not yet committed in Git* | The AI Studio workspace container does not contain a `.git` directory, so no Git commit SHA was minted inside this container. Export/commit these workspace changes to `charlesmiz/stage-2-3-marketplace-review` first, record the resulting staging commit SHA, and then execute the selective port below. |
+| **Staging Baseline** (`charlesmiz/stage-2-3-marketplace-review`) | `main` | `ddb1085eaaecf7e0e55ab95c531858ade470f774` | Baseline before Stage 2 & Stage 3 security remediation work. |
+| **Staging Remediation Commit** (`charlesmiz/stage-2-3-marketplace-review`) | `main` | `92eaaaae6944607ac6e6aac6aa0f0409572bac0f` | Stage 2 & Stage 3 security remediation commit in `charlesmiz/stage-2-3-marketplace-review` (with follow-up Migration 0015 trigger-permission and fenced-claim corrections applied on top before final selective port). |
 
 ---
 
@@ -261,12 +261,13 @@ Execute every check in order before merging the PR into `charlesmiz/Zogbem` `mai
    - Apply `0013`, `0014`, and `0015` in order on a clean or cloned staging Supabase project (with `0001`–`0012` already applied).
    - Verify with live SQL/RPC tests:
      - `set_rider_availability()` and `refresh_rider_location()` reject spoofed `p_zone_id` / `p_in_service_area = TRUE` when coordinates fall outside active `zones.boundary_geojson` polygons, and auto-set Free riders Offline when moving outside active coverage.
-     - `validate_ride_request_insert()` rejects coordinate pickups outside `pickup_zone_id`, rejects missing directional fare guidance when `require_fare_guidance_for_request = true`, and allows it when toggled to `false`.
+     - `validate_ride_request_insert()` succeeds for an authenticated customer without helper-function permission errors, rejects invalid or out-of-zone pickup coordinates, rejects missing directional fare guidance when `require_fare_guidance_for_request = true`, and allows it when toggled to `false`.
+     - `guard_riders_update()` allows verified rider updates without helper-function permission errors while preserving `SECURITY INVOKER` protected-field checks and keeping `is_rider_verified_and_approved(UUID)` revoked from `authenticated`.
      - Partial unique index `uq_ride_requests_one_active_per_customer` rejects concurrent duplicate active customer requests with SQLSTATE `23505`.
      - Direct `SELECT` on `public.ride_requests` by an un-matched notified rider returns 0 rows; `public.get_rider_incoming_requests()` returns ONLY masked pre-agreement fields without `pickup_latitude`, `pickup_longitude`, `pickup_note`, `pickup_landmark_id`, or customer PII.
      - Direct `SELECT` of `admin_notes`, `resolved_by_admin_id`, `resolved_at` or `UPDATE` on `public.trip_problem_reports` by `authenticated` raises a permission error; `admin_list_trip_problem_reports()` and `admin_update_trip_problem_report()` succeed for admins and atomically insert an `admin_audit_logs` row.
      - Legacy-unverified riders (`legacy_verification_review_required = true` or missing any verification timestamp) are blocked by `is_approved_rider()`, `set_rider_availability()`, and acceptance RPCs.
-     - `claim_matching_stage_dispatch()` allows only 1 concurrent caller per `(ride_request_id, stage)` and recovers stale claims after timeout.
+     - `claim_matching_stage_dispatch()` issues a unique `claim_token` per claim/reclamation, `write_matching_stage_notifications()` rejects stale tokens with zero rows written and enforces the max-5-per-stage batch cap, and `complete_matching_stage_dispatch()` only completes/releases matching `claim_token` ownership.
 2. **Automated Code & Build Gates on Port Branch**
    - `bun install --frozen-lockfile`
    - `npm run lint`

@@ -117,6 +117,27 @@ $$;
 
 REVOKE ALL ON FUNCTION app_private.get_config_bool(TEXT, BOOLEAN) FROM PUBLIC, anon, authenticated;
 
+-- Narrow, parameterless policy reader for SECURITY INVOKER ride_requests insert
+-- trigger. Keeps generic get_config_int/get_config_bool strictly revoked from
+-- authenticated/anon so non-public app_config keys cannot be probed.
+CREATE OR REPLACE FUNCTION app_private.get_ride_request_insert_policy()
+RETURNS TABLE (
+  require_fare_guidance BOOLEAN,
+  request_expiry_seconds INTEGER
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT
+    app_private.get_config_bool('require_fare_guidance_for_request', TRUE),
+    app_private.get_config_int('request_expiry_seconds', 180, 60, 1800);
+$$;
+
+REVOKE ALL ON FUNCTION app_private.get_ride_request_insert_policy() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION app_private.get_ride_request_insert_policy() TO authenticated, service_role;
+
 -- -----------------------------------------------------------------------------
 -- 2. Pure-PL/pgSQL Authoritative GeoJSON Geometry Engine (No PostGIS Assumed)
 --    Evaluates WGS84 (latitude, longitude) against active public.zones
@@ -146,7 +167,10 @@ AS $$
     AND p_longitude >= -180.0 AND p_longitude <= 180.0;
 $$;
 
-REVOKE ALL ON FUNCTION app_private.is_valid_coordinate_pair(DOUBLE PRECISION, DOUBLE PRECISION) FROM PUBLIC, anon, authenticated;
+-- Pure stateless coordinate bounds check (reads zero tables); granted to
+-- authenticated so SECURITY INVOKER validate_ride_request_insert() can invoke it.
+REVOKE ALL ON FUNCTION app_private.is_valid_coordinate_pair(DOUBLE PRECISION, DOUBLE PRECISION) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION app_private.is_valid_coordinate_pair(DOUBLE PRECISION, DOUBLE PRECISION) TO authenticated, service_role;
 
 CREATE OR REPLACE FUNCTION app_private.is_point_on_segment(
   p_px DOUBLE PRECISION,
@@ -313,6 +337,7 @@ CREATE OR REPLACE FUNCTION app_private.is_point_in_geojson_polygon(
 RETURNS BOOLEAN
 LANGUAGE plpgsql
 IMMUTABLE
+SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
@@ -364,7 +389,11 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION app_private.is_point_in_geojson_polygon(DOUBLE PRECISION, DOUBLE PRECISION, JSONB) FROM PUBLIC, anon, authenticated;
+-- Pure stateless GeoJSON polygon check (reads zero tables). Marked SECURITY
+-- DEFINER so internal sub-helpers (is_point_on_segment, is_point_in_ring,
+-- is_point_in_polygon_rings) remain strictly revoked from authenticated/anon.
+REVOKE ALL ON FUNCTION app_private.is_point_in_geojson_polygon(DOUBLE PRECISION, DOUBLE PRECISION, JSONB) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION app_private.is_point_in_geojson_polygon(DOUBLE PRECISION, DOUBLE PRECISION, JSONB) TO authenticated, service_role;
 
 CREATE OR REPLACE FUNCTION app_private.resolve_active_zone_for_point(
   p_latitude DOUBLE PRECISION,
@@ -625,7 +654,10 @@ BEGIN
       USING ERRCODE = '42501';
   END IF;
 
-  IF NOT app_private.is_rider_verified_and_approved(OLD.profile_id) THEN
+  -- OLD.profile_id = auth.uid() and non-anonymous session are already verified
+  -- above; call app_private.is_approved_rider() (SECURITY DEFINER, granted to
+  -- authenticated) so is_rider_verified_and_approved(UUID) stays strictly revoked.
+  IF NOT app_private.is_approved_rider() THEN
     RAISE EXCEPTION 'Operational updates require an approved, fully verified rider account.'
       USING ERRCODE = '42501';
   END IF;
@@ -1280,14 +1312,19 @@ BEGIN
     END;
   END IF;
 
-  -- Enforce fare-guidance availability when required by app_config (default TRUE)
-  v_require_guidance := app_private.get_config_bool('require_fare_guidance_for_request', TRUE);
+  -- Read only the two public ride-request policy knobs via narrow SECURITY
+  -- DEFINER helper (keeps generic get_config_bool/get_config_int revoked).
+  SELECT p.require_fare_guidance, p.request_expiry_seconds
+  INTO v_require_guidance, v_expiry_seconds
+  FROM app_private.get_ride_request_insert_policy() p;
+
+  v_require_guidance := COALESCE(v_require_guidance, TRUE);
+  v_expiry_seconds := COALESCE(v_expiry_seconds, 180);
+
   IF v_require_guidance AND NOT v_guidance_found THEN
     RAISE EXCEPTION 'Active directional fare guidance is required before creating a ride request for this route or zone pair.'
       USING ERRCODE = '22023';
   END IF;
-
-  v_expiry_seconds := app_private.get_config_int('request_expiry_seconds', 180, 60, 1800);
 
   IF NOT app_private.is_privileged_or_admin() THEN
     NEW.guidance_min_fare_ngn := v_min_fare;
@@ -2279,9 +2316,12 @@ REVOKE ALL ON FUNCTION public.rider_decline_request(UUID, TEXT) FROM PUBLIC, ano
 GRANT EXECUTE ON FUNCTION public.rider_decline_request(UUID, TEXT) TO authenticated, service_role;
 
 -- -----------------------------------------------------------------------------
--- 9. Atomic One-Batch-Per-Stage Matching Dispatch Claims (Section 5.A)
+-- 9. Atomic One-Batch-Per-Stage Matching Dispatch Claims with Fenced Ownership
 --    Guarantees at most ONE notification batch per (ride_request_id, stage),
---    even under concurrent customer polling, cron ticks, or retries.
+--    fences notification writes and completion with a per-claim UUID token so
+--    reclaimed stale workers can never write notifications or alter a newer
+--    worker's claim, and enforces the configured per-stage batch cap (default 5)
+--    inside PostgreSQL under row-level locking.
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS public.ride_request_stage_dispatches (
@@ -2289,17 +2329,31 @@ CREATE TABLE IF NOT EXISTS public.ride_request_stage_dispatches (
   matching_stage SMALLINT NOT NULL CHECK (matching_stage BETWEEN 1 AND 3),
   search_radius_m INTEGER NOT NULL CHECK (search_radius_m > 0),
   status TEXT NOT NULL DEFAULT 'claimed' CHECK (status IN ('claimed', 'completed')),
+  claim_token UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
+  claim_generation INTEGER NOT NULL DEFAULT 1 CHECK (claim_generation >= 1),
   notified_count INTEGER NOT NULL DEFAULT 0 CHECK (notified_count >= 0),
   claimed_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
   completed_at TIMESTAMPTZ,
   PRIMARY KEY (ride_request_id, matching_stage)
 );
 
+-- Idempotent column backfill in case an earlier staging draft created the table
+ALTER TABLE public.ride_request_stage_dispatches
+  ADD COLUMN IF NOT EXISTS claim_token UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid();
+ALTER TABLE public.ride_request_stage_dispatches
+  ADD COLUMN IF NOT EXISTS claim_generation INTEGER NOT NULL DEFAULT 1;
+
 ALTER TABLE public.ride_request_stage_dispatches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ride_request_stage_dispatches FORCE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE public.ride_request_stage_dispatches FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.ride_request_stage_dispatches TO service_role;
+
+-- Drop prior signatures cleanly if re-applying on an isolated staging DB
+DROP FUNCTION IF EXISTS public.claim_matching_stage_dispatch(UUID, SMALLINT, INTEGER, INTEGER);
+DROP FUNCTION IF EXISTS public.write_matching_stage_notifications(UUID, SMALLINT, UUID, INTEGER, JSONB, INTEGER);
+DROP FUNCTION IF EXISTS public.complete_matching_stage_dispatch(UUID, SMALLINT, INTEGER, BOOLEAN);
+DROP FUNCTION IF EXISTS public.complete_matching_stage_dispatch(UUID, SMALLINT, UUID, INTEGER, BOOLEAN);
 
 CREATE OR REPLACE FUNCTION public.claim_matching_stage_dispatch(
   p_ride_request_id UUID,
@@ -2309,7 +2363,8 @@ CREATE OR REPLACE FUNCTION public.claim_matching_stage_dispatch(
 )
 RETURNS TABLE (
   claimed BOOLEAN,
-  current_status TEXT
+  current_status TEXT,
+  claim_token UUID
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -2319,7 +2374,8 @@ DECLARE
   v_now TIMESTAMPTZ := pg_catalog.now();
   v_request RECORD;
   v_existing RECORD;
-  v_inserted_id UUID;
+  v_claim_token UUID;
+  v_inserted_token UUID;
   v_stale_secs INTEGER := GREATEST(10, LEAST(COALESCE(p_stale_claim_seconds, 30), 300));
 BEGIN
   IF NOT app_private.is_privileged_db_context() THEN
@@ -2342,15 +2398,19 @@ BEGIN
      OR v_request.status NOT IN ('open'::public.ride_request_status, 'negotiating'::public.ride_request_status)
      OR v_request.matched_rider_id IS NOT NULL
      OR v_request.expires_at <= v_now THEN
-    RETURN QUERY SELECT FALSE, 'not_open'::TEXT;
+    RETURN QUERY SELECT FALSE, 'not_open'::TEXT, NULL::UUID;
     RETURN;
   END IF;
+
+  v_claim_token := pg_catalog.gen_random_uuid();
 
   INSERT INTO public.ride_request_stage_dispatches (
     ride_request_id,
     matching_stage,
     search_radius_m,
     status,
+    claim_token,
+    claim_generation,
     claimed_at
   )
   VALUES (
@@ -2358,19 +2418,21 @@ BEGIN
     p_matching_stage,
     p_search_radius_m,
     'claimed',
+    v_claim_token,
+    1,
     v_now
   )
   ON CONFLICT (ride_request_id, matching_stage) DO NOTHING
-  RETURNING public.ride_request_stage_dispatches.ride_request_id INTO v_inserted_id;
+  RETURNING public.ride_request_stage_dispatches.claim_token INTO v_inserted_token;
 
-  IF v_inserted_id IS NOT NULL THEN
+  IF v_inserted_token IS NOT NULL THEN
     UPDATE public.ride_requests
     SET matching_stage = GREATEST(matching_stage, p_matching_stage),
         search_radius_m = GREATEST(search_radius_m, p_search_radius_m),
         updated_at = v_now
     WHERE id = p_ride_request_id;
 
-    RETURN QUERY SELECT TRUE, 'claimed'::TEXT;
+    RETURN QUERY SELECT TRUE, 'claimed'::TEXT, v_inserted_token;
     RETURN;
   END IF;
 
@@ -2383,8 +2445,15 @@ BEGIN
 
   IF v_existing.status = 'claimed'
      AND v_existing.claimed_at <= (v_now - pg_catalog.make_interval(secs => v_stale_secs)) THEN
+    -- Rotate claim_token and increment claim_generation so the stale worker's
+    -- previous token is immediately invalidated for both notification writes
+    -- and completion/release calls.
+    v_claim_token := pg_catalog.gen_random_uuid();
+
     UPDATE public.ride_request_stage_dispatches
-    SET claimed_at = v_now,
+    SET claim_token = v_claim_token,
+        claim_generation = claim_generation + 1,
+        claimed_at = v_now,
         search_radius_m = p_search_radius_m
     WHERE ride_request_id = p_ride_request_id
       AND matching_stage = p_matching_stage;
@@ -2395,20 +2464,209 @@ BEGIN
         updated_at = v_now
     WHERE id = p_ride_request_id;
 
-    RETURN QUERY SELECT TRUE, 'reclaimed'::TEXT;
+    RETURN QUERY SELECT TRUE, 'reclaimed'::TEXT, v_claim_token;
     RETURN;
   END IF;
 
-  RETURN QUERY SELECT FALSE, v_existing.status;
+  RETURN QUERY SELECT FALSE, v_existing.status, NULL::UUID;
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.claim_matching_stage_dispatch(UUID, SMALLINT, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_matching_stage_dispatch(UUID, SMALLINT, INTEGER, INTEGER) TO service_role;
 
+-- Fenced notification writer: validates the caller's current claim_token under
+-- row-level locking and enforces the per-stage batch limit (default 5 from
+-- app_config.matching_batch_size) across all notifications for this stage.
+CREATE OR REPLACE FUNCTION public.write_matching_stage_notifications(
+  p_ride_request_id UUID,
+  p_matching_stage SMALLINT,
+  p_claim_token UUID,
+  p_search_radius_m INTEGER,
+  p_notifications JSONB,
+  p_max_batch_size INTEGER DEFAULT NULL
+)
+RETURNS TABLE (
+  applied BOOLEAN,
+  inserted_count INTEGER,
+  notified_rider_ids UUID[],
+  reason TEXT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.now();
+  v_request RECORD;
+  v_claim RECORD;
+  v_config_batch_size INTEGER;
+  v_batch_limit INTEGER;
+  v_existing_stage_count INTEGER := 0;
+  v_remaining_slots INTEGER := 0;
+  v_item JSONB;
+  v_rider_id UUID;
+  v_distance_km DOUBLE PRECISION;
+  v_sent_at TIMESTAMPTZ;
+  v_expires_at TIMESTAMPTZ;
+  v_inserted_rider_id UUID;
+  v_inserted_ids UUID[] := ARRAY[]::UUID[];
+BEGIN
+  IF NOT app_private.is_privileged_db_context() THEN
+    RAISE EXCEPTION 'Writing matching stage notifications requires a privileged server context.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF p_ride_request_id IS NULL
+     OR p_matching_stage NOT BETWEEN 1 AND 3
+     OR p_claim_token IS NULL
+     OR p_search_radius_m IS NULL
+     OR p_search_radius_m <= 0 THEN
+    RETURN QUERY SELECT FALSE, 0, ARRAY[]::UUID[], 'invalid_parameters'::TEXT;
+    RETURN;
+  END IF;
+
+  -- Lock ride_requests first to match canonical locking order
+  SELECT rr.id, rr.status, rr.matched_rider_id, rr.expires_at
+  INTO v_request
+  FROM public.ride_requests rr
+  WHERE rr.id = p_ride_request_id
+  FOR UPDATE;
+
+  IF NOT FOUND
+     OR v_request.status NOT IN ('open'::public.ride_request_status, 'negotiating'::public.ride_request_status)
+     OR v_request.matched_rider_id IS NOT NULL
+     OR v_request.expires_at <= v_now THEN
+    RETURN QUERY SELECT FALSE, 0, ARRAY[]::UUID[], 'request_not_open'::TEXT;
+    RETURN;
+  END IF;
+
+  -- Lock and verify active fenced claim ownership
+  SELECT d.*
+  INTO v_claim
+  FROM public.ride_request_stage_dispatches d
+  WHERE d.ride_request_id = p_ride_request_id
+    AND d.matching_stage = p_matching_stage
+  FOR UPDATE;
+
+  IF NOT FOUND
+     OR v_claim.status <> 'claimed'
+     OR v_claim.claim_token IS DISTINCT FROM p_claim_token THEN
+    RETURN QUERY SELECT FALSE, 0, ARRAY[]::UUID[], 'claim_ownership_lost'::TEXT;
+    RETURN;
+  END IF;
+
+  v_config_batch_size := app_private.get_config_int('matching_batch_size', 5, 1, 20);
+  IF p_max_batch_size IS NOT NULL AND p_max_batch_size > 0 THEN
+    v_batch_limit := LEAST(v_config_batch_size, p_max_batch_size);
+  ELSE
+    v_batch_limit := v_config_batch_size;
+  END IF;
+
+  SELECT COUNT(*)::INTEGER
+  INTO v_existing_stage_count
+  FROM public.request_notifications rn
+  WHERE rn.ride_request_id = p_ride_request_id
+    AND rn.matching_stage = p_matching_stage;
+
+  v_remaining_slots := GREATEST(0, v_batch_limit - v_existing_stage_count);
+
+  IF v_remaining_slots > 0
+     AND p_notifications IS NOT NULL
+     AND pg_catalog.jsonb_typeof(p_notifications) = 'array' THEN
+    FOR v_item IN
+      SELECT elem
+      FROM pg_catalog.jsonb_array_elements(p_notifications) AS elem
+    LOOP
+      EXIT WHEN COALESCE(pg_catalog.array_length(v_inserted_ids, 1), 0) >= v_remaining_slots;
+
+      IF pg_catalog.jsonb_typeof(v_item) <> 'object' THEN
+        CONTINUE;
+      END IF;
+
+      BEGIN
+        v_rider_id := (v_item ->> 'rider_id')::UUID;
+      EXCEPTION
+        WHEN OTHERS THEN
+          CONTINUE;
+      END;
+
+      IF v_rider_id IS NULL THEN
+        CONTINUE;
+      END IF;
+
+      BEGIN
+        v_distance_km := COALESCE((v_item ->> 'distance_km')::DOUBLE PRECISION, 0);
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_distance_km := 0;
+      END;
+
+      BEGIN
+        v_sent_at := COALESCE((v_item ->> 'sent_at')::TIMESTAMPTZ, v_now);
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_sent_at := v_now;
+      END;
+
+      BEGIN
+        v_expires_at := COALESCE((v_item ->> 'expires_at')::TIMESTAMPTZ, v_request.expires_at);
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_expires_at := v_request.expires_at;
+      END;
+
+      v_inserted_rider_id := NULL;
+      INSERT INTO public.request_notifications (
+        ride_request_id,
+        rider_id,
+        status,
+        distance_km,
+        matching_stage,
+        search_radius_m,
+        sent_at,
+        expires_at
+      )
+      VALUES (
+        p_ride_request_id,
+        v_rider_id,
+        'sent'::public.notification_status,
+        v_distance_km,
+        p_matching_stage,
+        p_search_radius_m,
+        v_sent_at,
+        v_expires_at
+      )
+      ON CONFLICT (ride_request_id, rider_id) DO NOTHING
+      RETURNING rider_id INTO v_inserted_rider_id;
+
+      IF v_inserted_rider_id IS NOT NULL THEN
+        v_inserted_ids := pg_catalog.array_append(v_inserted_ids, v_inserted_rider_id);
+      END IF;
+    END LOOP;
+  END IF;
+
+  UPDATE public.ride_request_stage_dispatches
+  SET notified_count = v_existing_stage_count + COALESCE(pg_catalog.array_length(v_inserted_ids, 1), 0)
+  WHERE ride_request_id = p_ride_request_id
+    AND matching_stage = p_matching_stage
+    AND claim_token = p_claim_token;
+
+  RETURN QUERY SELECT
+    TRUE,
+    COALESCE(pg_catalog.array_length(v_inserted_ids, 1), 0),
+    v_inserted_ids,
+    'ok'::TEXT;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.write_matching_stage_notifications(UUID, SMALLINT, UUID, INTEGER, JSONB, INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.write_matching_stage_notifications(UUID, SMALLINT, UUID, INTEGER, JSONB, INTEGER) TO service_role;
+
 CREATE OR REPLACE FUNCTION public.complete_matching_stage_dispatch(
   p_ride_request_id UUID,
   p_matching_stage SMALLINT,
+  p_claim_token UUID,
   p_notified_count INTEGER DEFAULT 0,
   p_failed BOOLEAN DEFAULT FALSE
 )
@@ -2419,26 +2677,58 @@ SET search_path = ''
 AS $$
 DECLARE
   v_now TIMESTAMPTZ := pg_catalog.now();
+  v_claim RECORD;
+  v_stage_notif_count INTEGER := 0;
 BEGIN
   IF NOT app_private.is_privileged_db_context() THEN
     RAISE EXCEPTION 'Completing matching stage dispatches requires a privileged server context.'
       USING ERRCODE = '42501';
   END IF;
 
-  IF p_failed = TRUE AND COALESCE(p_notified_count, 0) = 0 THEN
+  IF p_ride_request_id IS NULL
+     OR p_matching_stage NOT BETWEEN 1 AND 3
+     OR p_claim_token IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  -- Lock and strictly verify current claim_token ownership so a stale worker
+  -- can never delete, release, or mark complete a reclaimed/newer claim.
+  SELECT d.*
+  INTO v_claim
+  FROM public.ride_request_stage_dispatches d
+  WHERE d.ride_request_id = p_ride_request_id
+    AND d.matching_stage = p_matching_stage
+  FOR UPDATE;
+
+  IF NOT FOUND
+     OR v_claim.status <> 'claimed'
+     OR v_claim.claim_token IS DISTINCT FROM p_claim_token THEN
+    RETURN FALSE;
+  END IF;
+
+  SELECT COUNT(*)::INTEGER
+  INTO v_stage_notif_count
+  FROM public.request_notifications rn
+  WHERE rn.ride_request_id = p_ride_request_id
+    AND rn.matching_stage = p_matching_stage;
+
+  IF p_failed = TRUE AND v_stage_notif_count = 0 AND COALESCE(p_notified_count, 0) = 0 THEN
     DELETE FROM public.ride_request_stage_dispatches
     WHERE ride_request_id = p_ride_request_id
       AND matching_stage = p_matching_stage
-      AND status = 'claimed';
+      AND status = 'claimed'
+      AND claim_token = p_claim_token;
     RETURN FALSE;
   END IF;
 
   UPDATE public.ride_request_stage_dispatches
   SET status = 'completed',
-      notified_count = GREATEST(0, COALESCE(p_notified_count, 0)),
+      notified_count = GREATEST(v_stage_notif_count, COALESCE(p_notified_count, 0)),
       completed_at = v_now
   WHERE ride_request_id = p_ride_request_id
-    AND matching_stage = p_matching_stage;
+    AND matching_stage = p_matching_stage
+    AND status = 'claimed'
+    AND claim_token = p_claim_token;
 
   UPDATE public.ride_requests
   SET last_dispatched_at = v_now,
@@ -2449,8 +2739,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.complete_matching_stage_dispatch(UUID, SMALLINT, INTEGER, BOOLEAN) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.complete_matching_stage_dispatch(UUID, SMALLINT, INTEGER, BOOLEAN) TO service_role;
+REVOKE ALL ON FUNCTION public.complete_matching_stage_dispatch(UUID, SMALLINT, UUID, INTEGER, BOOLEAN) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.complete_matching_stage_dispatch(UUID, SMALLINT, UUID, INTEGER, BOOLEAN) TO service_role;
 
 -- -----------------------------------------------------------------------------
 -- 10. Problem-Report Privacy & Atomic Admin Auditing (Section 7)

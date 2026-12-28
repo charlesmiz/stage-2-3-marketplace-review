@@ -1654,94 +1654,304 @@ test('Unit (Remediation): Canonical Rider Availability contract parses GET, POST
 // ============================================================================
 
 /**
- * Deterministic in-memory mirror of Migration 0015's atomic stage-dispatch
- * claim table (`ride_request_stage_dispatches`) and stale-claim recovery.
+ * Deterministic in-memory mirror of Migration 0015's fenced atomic
+ * stage-dispatch claim table (`ride_request_stage_dispatches`), fenced
+ * `write_matching_stage_notifications()`, fenced `complete_matching_stage_dispatch()`,
+ * stale-claim reclamation with token rotation, and per-stage batch cap (default 5).
+ *
+ * NOTE: Deterministic in-memory simulation ONLY — NOT a live PostgreSQL test.
  */
 class AtomicStageDispatchSimulator {
   private claims = new Map<
     string,
-    { status: 'claimed' | 'dispatched'; claimedAtMs: number; notifiedCount: number }
+    {
+      status: 'claimed' | 'completed';
+      claimToken: string;
+      claimGeneration: number;
+      claimedAtMs: number;
+      notifiedCount: number;
+    }
   >();
-  private notifiedRiders = new Map<string, Set<string>>();
+  private notifiedByRequest = new Map<string, Set<string>>();
+  private notifiedByStage = new Map<string, Set<string>>();
+  private tokenSeq = 0;
 
   claimStage(
     requestId: string,
     stage: number,
     nowMs: number,
-    staleClaimSeconds = 45
-  ): boolean {
+    staleClaimSeconds = 30
+  ): { claimed: true; status: 'claimed' | 'reclaimed'; claimToken: string; generation: number } | { claimed: false; status: string; claimToken: null } {
     const key = `${requestId}:${stage}`;
     const existing = this.claims.get(key);
     if (!existing) {
-      this.claims.set(key, { status: 'claimed', claimedAtMs: nowMs, notifiedCount: 0 });
-      return true;
+      const claimToken = `claim-token-${++this.tokenSeq}`;
+      this.claims.set(key, {
+        status: 'claimed',
+        claimToken,
+        claimGeneration: 1,
+        claimedAtMs: nowMs,
+        notifiedCount: 0,
+      });
+      return { claimed: true, status: 'claimed', claimToken, generation: 1 };
     }
-    if (existing.status === 'dispatched') {
-      return false;
+    if (existing.status === 'completed') {
+      return { claimed: false, status: 'completed', claimToken: null };
     }
     if (nowMs - existing.claimedAtMs >= staleClaimSeconds * 1000) {
-      this.claims.set(key, { status: 'claimed', claimedAtMs: nowMs, notifiedCount: 0 });
-      return true;
+      const claimToken = `claim-token-${++this.tokenSeq}`;
+      existing.claimToken = claimToken;
+      existing.claimGeneration += 1;
+      existing.claimedAtMs = nowMs;
+      return {
+        claimed: true,
+        status: 'reclaimed',
+        claimToken,
+        generation: existing.claimGeneration,
+      };
     }
-    return false;
+    return { claimed: false, status: existing.status, claimToken: null };
   }
 
-  completeStage(requestId: string, stage: number, riderIds: string[]): number {
+  writeStageNotifications(
+    requestId: string,
+    stage: number,
+    claimToken: string,
+    riderIds: string[],
+    maxBatchSize = 5
+  ): { applied: boolean; insertedCount: number; insertedRiderIds: string[]; reason: string } {
     const key = `${requestId}:${stage}`;
-    const set = this.notifiedRiders.get(requestId) ?? new Set<string>();
-    let inserted = 0;
+    const claim = this.claims.get(key);
+    if (!claim || claim.status !== 'claimed' || claim.claimToken !== claimToken) {
+      return {
+        applied: false,
+        insertedCount: 0,
+        insertedRiderIds: [],
+        reason: 'claim_ownership_lost',
+      };
+    }
+
+    const reqSet = this.notifiedByRequest.get(requestId) ?? new Set<string>();
+    const stageSet = this.notifiedByStage.get(key) ?? new Set<string>();
+    const remainingSlots = Math.max(0, maxBatchSize - stageSet.size);
+    const insertedRiderIds: string[] = [];
+
     for (const riderId of riderIds) {
-      if (!set.has(riderId)) {
-        set.add(riderId);
-        inserted += 1;
+      if (insertedRiderIds.length >= remainingSlots) break;
+      if (!reqSet.has(riderId)) {
+        reqSet.add(riderId);
+        stageSet.add(riderId);
+        insertedRiderIds.push(riderId);
       }
     }
-    this.notifiedRiders.set(requestId, set);
-    const existing = this.claims.get(key);
-    if (existing) {
-      existing.status = 'dispatched';
-      existing.notifiedCount = inserted;
+
+    this.notifiedByRequest.set(requestId, reqSet);
+    this.notifiedByStage.set(key, stageSet);
+    claim.notifiedCount = stageSet.size;
+    return {
+      applied: true,
+      insertedCount: insertedRiderIds.length,
+      insertedRiderIds,
+      reason: 'ok',
+    };
+  }
+
+  completeStage(
+    requestId: string,
+    stage: number,
+    claimToken: string,
+    options: { failed?: boolean } = {}
+  ): boolean {
+    const key = `${requestId}:${stage}`;
+    const claim = this.claims.get(key);
+    if (!claim || claim.status !== 'claimed' || claim.claimToken !== claimToken) {
+      return false;
     }
-    return inserted;
+
+    const stageCount = this.notifiedByStage.get(key)?.size ?? 0;
+    if (options.failed && stageCount === 0) {
+      this.claims.delete(key);
+      return false;
+    }
+
+    claim.status = 'completed';
+    claim.notifiedCount = stageCount;
+    return true;
+  }
+
+  getClaim(requestId: string, stage: number) {
+    return this.claims.get(`${requestId}:${stage}`) ?? null;
   }
 
   getNotifiedCount(requestId: string): number {
-    return this.notifiedRiders.get(requestId)?.size ?? 0;
+    return this.notifiedByRequest.get(requestId)?.size ?? 0;
+  }
+
+  getStageNotifiedCount(requestId: string, stage: number): number {
+    return this.notifiedByStage.get(`${requestId}:${stage}`)?.size ?? 0;
   }
 }
 
-test('Simulation (Remediation): Atomic stage-dispatch lock guarantees one batch per (request, stage) under racing callers and supports stale-claim recovery', () => {
+test('Simulation (Remediation): Atomic stage-dispatch lock guarantees one batch per (request, stage) under racing callers and supports stale-claim recovery with unique tokens', () => {
   const lockSim = new AtomicStageDispatchSimulator();
   const t0 = Date.parse('2026-06-01T12:00:00.000Z');
 
   // 5 concurrent workers race to dispatch Stage 1 for req-race
   const claimResults = Array.from({ length: 5 }, () =>
-    lockSim.claimStage('req-race', 1, t0)
+    lockSim.claimStage('req-race', 1, t0, 30)
   );
-  assert.equal(claimResults.filter(Boolean).length, 1);
+  const winners = claimResults.filter((r) => r.claimed);
+  assert.equal(winners.length, 1);
+  assert.ok(winners[0].claimed);
 
-  // Winner dispatches 5 riders and completes stage 1
-  const insertedStage1 = lockSim.completeStage('req-race', 1, [
-    'r1',
-    'r2',
-    'r3',
-    'r4',
-    'r5',
-  ]);
-  assert.equal(insertedStage1, 5);
+  // Winner writes 5 notifications with its fencing token and completes stage 1
+  const write1 = lockSim.writeStageNotifications(
+    'req-race',
+    1,
+    winners[0].claimToken,
+    ['r1', 'r2', 'r3', 'r4', 'r5']
+  );
+  assert.equal(write1.applied, true);
+  assert.equal(write1.insertedCount, 5);
+  assert.equal(lockSim.completeStage('req-race', 1, winners[0].claimToken), true);
 
   // Late retries for Stage 1 MUST be blocked even after stale timeout
-  assert.equal(lockSim.claimStage('req-race', 1, t0 + 120_000), false);
+  const lateRetry = lockSim.claimStage('req-race', 1, t0 + 120_000, 30);
+  assert.equal(lateRetry.claimed, false);
+  assert.equal(lateRetry.status, 'completed');
 
-  // Stage 2 can be claimed once at t+60s, and a crashed worker's claim recovers after 45s
-  assert.equal(lockSim.claimStage('req-race', 2, t0 + 60_000), true);
-  // Before 45s stale window, second worker is blocked
-  assert.equal(lockSim.claimStage('req-race', 2, t0 + 90_000), false);
-  // At 45s stale window without completion, recovery worker acquires Stage 2
-  assert.equal(lockSim.claimStage('req-race', 2, t0 + 105_000), true);
-  const insertedStage2 = lockSim.completeStage('req-race', 2, ['r6', 'r7', 'r8']);
-  assert.equal(insertedStage2, 3);
+  // Stage 2 can be claimed once at t+60s, and a crashed worker's claim recovers after 30s
+  const workerA = lockSim.claimStage('req-race', 2, t0 + 60_000, 30);
+  assert.equal(workerA.claimed, true);
+  // Before 30s stale window, second worker is blocked
+  assert.equal(lockSim.claimStage('req-race', 2, t0 + 80_000, 30).claimed, false);
+  // At 30s stale window without completion, recovery worker B reclaims Stage 2 with a NEW token
+  const workerB = lockSim.claimStage('req-race', 2, t0 + 95_000, 30);
+  assert.equal(workerB.claimed, true);
+  if (workerA.claimed && workerB.claimed) {
+    assert.notEqual(workerB.claimToken, workerA.claimToken);
+    assert.equal(workerB.generation, 2);
+    const write2 = lockSim.writeStageNotifications(
+      'req-race',
+      2,
+      workerB.claimToken,
+      ['r6', 'r7', 'r8']
+    );
+    assert.equal(write2.applied, true);
+    assert.equal(write2.insertedCount, 3);
+    assert.equal(lockSim.completeStage('req-race', 2, workerB.claimToken), true);
+  }
   assert.equal(lockSim.getNotifiedCount('req-race'), 8);
+});
+
+test('Simulation (Remediation): Stale dispatcher loses ownership after reclamation and cannot write notifications, release, or complete the reclaimed stage', () => {
+  const lockSim = new AtomicStageDispatchSimulator();
+  const t0 = Date.parse('2026-06-01T12:00:00.000Z');
+
+  // Worker A acquires Stage 1 and stalls beyond stale window
+  const claimA = lockSim.claimStage('req-stale', 1, t0, 30);
+  assert.equal(claimA.claimed, true);
+  assert.ok(claimA.claimed);
+
+  // Worker B reclaims Stage 1 at t+35s and receives a fresh token
+  const claimB = lockSim.claimStage('req-stale', 1, t0 + 35_000, 30);
+  assert.equal(claimB.claimed, true);
+  assert.ok(claimB.claimed);
+  assert.equal(claimB.status, 'reclaimed');
+  assert.notEqual(claimB.claimToken, claimA.claimToken);
+
+  // Worker A wakes up and tries to write notifications with its stale token -> MUST BE REJECTED
+  const staleWrite = lockSim.writeStageNotifications(
+    'req-stale',
+    1,
+    claimA.claimToken,
+    ['r-stale-1', 'r-stale-2', 'r-stale-3']
+  );
+  assert.equal(staleWrite.applied, false);
+  assert.equal(staleWrite.insertedCount, 0);
+  assert.equal(staleWrite.reason, 'claim_ownership_lost');
+  assert.equal(lockSim.getStageNotifiedCount('req-stale', 1), 0);
+
+  // Worker A tries to mark Stage 1 complete OR release on failure -> MUST BE REJECTED
+  assert.equal(lockSim.completeStage('req-stale', 1, claimA.claimToken), false);
+  assert.equal(
+    lockSim.completeStage('req-stale', 1, claimA.claimToken, { failed: true }),
+    false
+  );
+
+  // Worker B's active claim MUST remain intact (still 'claimed' with tokenB)
+  const activeClaim = lockSim.getClaim('req-stale', 1);
+  assert.ok(activeClaim);
+  assert.equal(activeClaim.status, 'claimed');
+  assert.equal(activeClaim.claimToken, claimB.claimToken);
+
+  // Worker B writes its valid batch and completes Stage 1 cleanly
+  const validWrite = lockSim.writeStageNotifications(
+    'req-stale',
+    1,
+    claimB.claimToken,
+    ['r-b-1', 'r-b-2', 'r-b-3', 'r-b-4', 'r-b-5']
+  );
+  assert.equal(validWrite.applied, true);
+  assert.equal(validWrite.insertedCount, 5);
+  assert.equal(lockSim.completeStage('req-stale', 1, claimB.claimToken), true);
+  assert.equal(lockSim.getClaim('req-stale', 1)?.status, 'completed');
+});
+
+test('Simulation (Remediation): Concurrent and reclaimed stage dispatches never exceed the max 5 newly notified riders per stage', () => {
+  const lockSim = new AtomicStageDispatchSimulator();
+  const t0 = Date.parse('2026-06-01T12:00:00.000Z');
+
+  // Case 1: Single worker submits 8 candidates -> capped strictly at 5
+  const c1 = lockSim.claimStage('req-cap-1', 1, t0, 30);
+  assert.ok(c1.claimed);
+  const w1 = lockSim.writeStageNotifications(
+    'req-cap-1',
+    1,
+    c1.claimToken,
+    ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8'],
+    5
+  );
+  assert.equal(w1.applied, true);
+  assert.equal(w1.insertedCount, 5);
+  assert.equal(lockSim.getStageNotifiedCount('req-cap-1', 1), 5);
+  assert.equal(lockSim.completeStage('req-cap-1', 1, c1.claimToken), true);
+
+  // Case 2: Worker A writes 3 notifications then crashes before completion;
+  // Worker B reclaims Stage 1 after 30s and submits 5 more riders -> only 2 slots remain,
+  // total newly notified riders for Stage 1 stays strictly <= 5.
+  const cA = lockSim.claimStage('req-cap-2', 1, t0, 30);
+  assert.ok(cA.claimed);
+  const partialA = lockSim.writeStageNotifications(
+    'req-cap-2',
+    1,
+    cA.claimToken,
+    ['r1', 'r2', 'r3'],
+    5
+  );
+  assert.equal(partialA.applied, true);
+  assert.equal(partialA.insertedCount, 3);
+
+  const cB = lockSim.claimStage('req-cap-2', 1, t0 + 35_000, 30);
+  assert.ok(cB.claimed);
+  // Stale Worker A cannot write any more rows
+  assert.equal(
+    lockSim.writeStageNotifications('req-cap-2', 1, cA.claimToken, ['r9', 'r10'], 5).applied,
+    false
+  );
+  // Worker B fills only the remaining 2 slots (3 + 2 = 5 max)
+  const finishB = lockSim.writeStageNotifications(
+    'req-cap-2',
+    1,
+    cB.claimToken,
+    ['r3', 'r4', 'r5', 'r6', 'r7'],
+    5
+  );
+  assert.equal(finishB.applied, true);
+  assert.equal(finishB.insertedCount, 2);
+  assert.deepEqual(finishB.insertedRiderIds, ['r4', 'r5']);
+  assert.equal(lockSim.getStageNotifiedCount('req-cap-2', 1), 5);
+  assert.equal(lockSim.completeStage('req-cap-2', 1, cB.claimToken), true);
 });
 
 test('Simulation (Remediation): Single rider racing two different ride requests simultaneously can only win one', () => {
@@ -1859,7 +2069,7 @@ test('Security Static Verification: Migration 0015 enforces PostgreSQL geometry 
   );
   assert.match(
     sql0015,
-    /CREATE OR REPLACE FUNCTION app_private\.validate_ride_request_insert[\s\S]*?require_fare_guidance_for_request/
+    /CREATE OR REPLACE FUNCTION app_private\.validate_ride_request_insert[\s\S]*?get_ride_request_insert_policy/
   );
 
   // 3.C Database-enforced pre-agreement pickup privacy:
@@ -1919,18 +2129,183 @@ test('Security Static Verification: Migration 0015 enforces PostgreSQL geometry 
     /CREATE OR REPLACE FUNCTION public\.accept_ride_offer[\s\S]*?assert_rider_live_marketplace_eligibility/
   );
 
-  // 5.A Atomic stage-dispatch claim table & RPCs
+  // 5.A Atomic stage-dispatch claim table & fenced RPCs
   assert.match(sql0015, /CREATE TABLE IF NOT EXISTS public\.ride_request_stage_dispatches/);
+  assert.match(sql0015, /claim_token UUID NOT NULL/);
+  assert.match(sql0015, /claim_generation INTEGER NOT NULL/);
   assert.match(sql0015, /ALTER TABLE public\.ride_request_stage_dispatches FORCE ROW LEVEL SECURITY/);
-  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.claim_matching_stage_dispatch/);
-  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.complete_matching_stage_dispatch/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.claim_matching_stage_dispatch[\s\S]*?claim_token UUID/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.write_matching_stage_notifications[\s\S]*?claim_token IS DISTINCT FROM p_claim_token/);
+  assert.match(sql0015, /CREATE OR REPLACE FUNCTION public\.complete_matching_stage_dispatch[\s\S]*?claim_token IS DISTINCT FROM p_claim_token/);
 
   // 7. Single active request per customer partial unique index with non-destructive pre-check
   assert.match(sql0015, /uq_ride_requests_one_active_per_customer/);
   assert.match(sql0015, /RAISE EXCEPTION[\s\S]*?multiple active ride requests/i);
 });
 
-test('Security Static Verification: Server routes, views, and UI use hardened RPCs, canonical availability parser, and fare-guidance enforcement', () => {
+test('Security Static Verification (Focused Migration 0015 Audit): SECURITY INVOKER triggers invoke only authenticated-executable least-privilege helpers while keeping sensitive helpers revoked', () => {
+  const sql0009 = fs.readFileSync(
+    path.join(ROOT, 'supabase/migrations/0009_batch_1_5b_security_corrections.sql'),
+    'utf8'
+  );
+  const sql0015 = fs.readFileSync(
+    path.join(ROOT, 'supabase/migrations/0015_stage2_stage3_security_remediation.sql'),
+    'utf8'
+  );
+
+  // 1. Authenticated customer ride_requests INSERT path:
+  //    validate_ride_request_insert() stays SECURITY INVOKER (so is_privileged_or_admin()
+  //    checks true current_user and never bypasses protected fields) and calls ONLY
+  //    helpers granted EXECUTE to authenticated.
+  const insertTriggerMatch = sql0015.match(
+    /CREATE OR REPLACE FUNCTION app_private\.validate_ride_request_insert\(\)[\s\S]*?\$\$;/
+  );
+  assert.ok(insertTriggerMatch, 'validate_ride_request_insert() must exist in 0015');
+  const insertTriggerBody = insertTriggerMatch[0];
+  assert.match(insertTriggerBody, /\bSECURITY INVOKER\b/);
+  assert.match(insertTriggerBody, /SET search_path = ''/);
+  // Must NOT call revoked generic config readers directly
+  assert.doesNotMatch(insertTriggerBody, /app_private\.get_config_bool\(/);
+  assert.doesNotMatch(insertTriggerBody, /app_private\.get_config_int\(/);
+  // Must validate invalid & out-of-zone pickup coordinates
+  assert.match(insertTriggerBody, /app_private\.is_valid_coordinate_pair\(/);
+  assert.match(insertTriggerBody, /app_private\.is_point_in_geojson_polygon\(/);
+  assert.match(insertTriggerBody, /Pickup coordinates do not fall inside the boundary polygon/);
+  assert.match(insertTriggerBody, /app_private\.get_ride_request_insert_policy\(\)/);
+
+  // Every app_private helper called inside validate_ride_request_insert() must be granted to authenticated
+  assert.match(
+    sql0015,
+    /GRANT EXECUTE ON FUNCTION app_private\.is_valid_coordinate_pair\(DOUBLE PRECISION, DOUBLE PRECISION\) TO authenticated, service_role;/
+  );
+  assert.match(
+    sql0015,
+    /CREATE OR REPLACE FUNCTION app_private\.is_point_in_geojson_polygon[\s\S]*?SECURITY DEFINER[\s\S]*?SET search_path = ''/
+  );
+  assert.match(
+    sql0015,
+    /GRANT EXECUTE ON FUNCTION app_private\.is_point_in_geojson_polygon\(DOUBLE PRECISION, DOUBLE PRECISION, JSONB\) TO authenticated, service_role;/
+  );
+  assert.match(
+    sql0015,
+    /GRANT EXECUTE ON FUNCTION app_private\.get_ride_request_insert_policy\(\) TO authenticated, service_role;/
+  );
+  assert.match(
+    sql0009,
+    /GRANT EXECUTE ON FUNCTION app_private\.is_privileged_or_admin\(\) TO authenticated, service_role;/
+  );
+
+  // 2. Verified rider UPDATE path:
+  //    guard_riders_update() stays SECURITY INVOKER (so is_privileged_db_context()
+  //    checks true current_user) and calls is_approved_rider() (granted to authenticated)
+  //    instead of revoked is_rider_verified_and_approved(UUID).
+  const riderTriggerMatch = sql0015.match(
+    /CREATE OR REPLACE FUNCTION app_private\.guard_riders_update\(\)[\s\S]*?\$\$;/
+  );
+  assert.ok(riderTriggerMatch, 'guard_riders_update() must exist in 0015');
+  const riderTriggerBody = riderTriggerMatch[0];
+  assert.match(riderTriggerBody, /\bSECURITY INVOKER\b/);
+  assert.match(riderTriggerBody, /SET search_path = ''/);
+  assert.match(riderTriggerBody, /app_private\.is_approved_rider\(\)/);
+  assert.doesNotMatch(riderTriggerBody, /app_private\.is_rider_verified_and_approved\(/);
+  assert.match(
+    sql0015,
+    /GRANT EXECUTE ON FUNCTION app_private\.is_approved_rider\(\) TO authenticated, service_role;/
+  );
+  assert.match(
+    sql0009,
+    /GRANT EXECUTE ON FUNCTION app_private\.is_privileged_db_context\(\) TO authenticated, service_role;/
+  );
+  assert.match(
+    sql0009,
+    /GRANT EXECUTE ON FUNCTION app_private\.is_non_anonymous_authenticated\(\) TO authenticated, service_role;/
+  );
+
+  // 3. Least-privilege boundary: sensitive app_private helpers & trigger functions
+  //    MUST remain strictly revoked from PUBLIC, anon, authenticated (no blanket schema grants).
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.get_config_int\(TEXT, INTEGER, INTEGER, INTEGER\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.get_config_bool\(TEXT, BOOLEAN\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.is_rider_verified_and_approved\(UUID\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.resolve_active_zone_for_point\(DOUBLE PRECISION, DOUBLE PRECISION, TEXT\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.is_point_on_segment\([\s\S]*?\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.is_point_in_ring\([\s\S]*?\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.is_point_in_polygon_rings\([\s\S]*?\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.guard_riders_update\(\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.match(
+    sql0015,
+    /REVOKE ALL ON FUNCTION app_private\.validate_ride_request_insert\(\) FROM PUBLIC, anon, authenticated;/
+  );
+  assert.doesNotMatch(sql0015, /GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA app_private/);
+});
+
+test('Unit (Remediation): Invalid and out-of-zone pickup coordinates are rejected before request creation', () => {
+  const activeZones: ActiveZoneBoundary[] = [
+    {
+      id: 'zone-tanke',
+      code: 'tanke',
+      name: 'Tanke',
+      pilot_area_code: 'ilorin_pilot',
+      is_active: true,
+      boundary_geojson: TEST_SQUARE_POLYGON,
+    },
+    {
+      id: 'zone-inactive',
+      code: 'inactive',
+      name: 'Inactive Zone',
+      pilot_area_code: 'ilorin_pilot',
+      is_active: false,
+      boundary_geojson: TEST_SQUARE_POLYGON,
+    },
+  ];
+
+  // Invalid coordinate values rejected
+  assert.equal(isValidCoordinatePair(Number.NaN, 4.5), false);
+  assert.equal(isValidCoordinatePair(95, 4.5), false);
+  assert.equal(isValidCoordinatePair(8.5, 190), false);
+  assert.equal(isValidCoordinatePair(null, 4.5), false);
+
+  // Out-of-zone coordinate rejected even when numerically valid
+  assert.equal(isPointInGeoJsonPolygon({ latitude: 9.2, longitude: 5.2 }, TEST_SQUARE_POLYGON), false);
+  assert.equal(
+    resolveActiveZoneForPoint({ latitude: 9.2, longitude: 5.2 }, activeZones, 'ilorin_pilot'),
+    null
+  );
+
+  // Valid in-zone coordinate resolves to active zone only (never inactive zone)
+  const resolved = resolveActiveZoneForPoint(
+    { latitude: 8.49, longitude: 4.55 },
+    activeZones,
+    'ilorin_pilot'
+  );
+  assert.ok(resolved);
+  assert.equal(resolved.id, 'zone-tanke');
+});
+
+test('Security Static Verification: Server routes, views, and UI use hardened RPCs, fenced dispatcher writes, canonical availability parser, and fare-guidance enforcement', () => {
   const riderViews = fs.readFileSync(
     path.join(ROOT, 'src/lib/marketplace/rider-views.ts'),
     'utf8'
@@ -1954,7 +2329,11 @@ test('Security Static Verification: Server routes, views, and UI use hardened RP
     'utf8'
   );
   assert.match(dispatcher, /rpc\(\s*'claim_matching_stage_dispatch'/);
+  assert.match(dispatcher, /rpc\(\s*'write_matching_stage_notifications'/);
   assert.match(dispatcher, /rpc\(\s*'complete_matching_stage_dispatch'/);
+  assert.match(dispatcher, /p_claim_token:\s*claimToken/);
+  // Dispatcher MUST NOT perform unfenced direct upserts into request_notifications
+  assert.doesNotMatch(dispatcher, /from\('request_notifications'\)[\s\S]{0,120}\.upsert\(/);
   assert.match(dispatcher, /loadAuthoritativeMarketplaceConfig/);
 
   const riderShell = fs.readFileSync(
