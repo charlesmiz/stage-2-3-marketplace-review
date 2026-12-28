@@ -1,0 +1,659 @@
+# ZOGBEM — Complete Stage 2 Core Operations and Stage 3 Operational Marketplace
+
+## 1. OBJECTIVE
+
+Continue development of the existing ZOGBEM application in the connected repository:
+
+**GitHub:** `charlesmiz/Zogbem`  
+**Branch:** `main`
+
+Your task is to complete the actual operational marketplace, including the backend, database integration, server-side business logic, existing customer and rider interface wiring, realtime updates, trip lifecycle and administrative monitoring.
+
+This is an implementation task, not a proposal, redesign exercise or read-only audit.
+
+The application must become capable of supporting a complete real test journey:
+
+Customer creates a ride request → eligible nearby riders receive it → a rider accepts or counteroffers → customer accepts the counteroffer if applicable → a single fare agreement is secured → exact contact and pickup information is unlocked → rider arrives → trip starts → trip completes → history and feedback are recorded.
+
+**Do not stop after building the screens. Every operational action must work against the database through validated backend operations.**
+
+## 2. EXISTING ARCHITECTURE — PRESERVE IT
+
+The existing application uses:
+
+- Next.js App Router and React.
+- TypeScript with strict typing.
+- Tailwind CSS.
+- Supabase PostgreSQL.
+- Supabase Auth for riders and administrators.
+- Supabase Anonymous Auth and secure customer sessions.
+- Supabase Row Level Security (RLS).
+- Supabase Realtime.
+- Leaflet for maps.
+- Vercel-compatible Next.js deployment.
+
+Do not migrate to Firebase, Express, another database or another hosting platform.
+
+### Existing implementation to preserve
+
+The repository already contains:
+
+- Customer interface components:
+  - `CustomerDiscoveryFlow.tsx`
+  - `CustomerActiveRideFlow.tsx`
+  - `CustomerRidesHistory.tsx`
+  - `CustomerProfileAndHelp.tsx`
+- Rider interface components:
+  - `RiderDashboard.tsx`
+  - `RiderRequestNegotiation.tsx`
+  - `RiderTripOperations.tsx`
+  - `RiderHistoryAndProfile.tsx`
+  - `RiderApplicationStatus.tsx`
+- Role-specific shells:
+  - `CustomerShell.tsx`
+  - `RiderShell.tsx`
+  - `AdminShell.tsx`
+- Existing administrative interfaces for geography, zones, rider applications, fares and audit activity.
+- Migrations `0001` through `0012`.
+- Existing marketplace tables, including `ride_requests`, `offers`, `request_notifications`, `events`, `feedback`, `admin_audit_logs` and `app_config`.
+
+Inspect these files before editing them.
+
+**Do not recreate existing components, replace the established design system or duplicate existing database tables simply because their functionality is unfinished.**
+
+The existing UI already has intentional backend-pending notices. Replace those notices with real functionality after the corresponding APIs have been implemented and tested.
+
+## 3. NON-NEGOTIABLE PROTECTED FUNCTIONALITY
+
+Preserve all existing security and product decisions.
+
+### Authentication
+
+Authentication currently works through the existing test route. Keep it working.
+
+Do not change:
+- Existing Supabase Auth configuration.
+- Existing rider login and public application registration.
+- Existing authentication callback and redirects.
+- Customer Anonymous Auth and guest-session management.
+- Session cookies, authentication middleware or role derivation.
+
+Do not make Google OAuth production verification a prerequisite for this work.
+
+Do not reintroduce invitation-only rider registration. Anyone may apply publicly, but registration does not grant permission to operate.
+
+### Rider approval
+
+Only riders whose accounts are active, contact ownership is verified, manual identity and operating-eligibility checks are complete, and administrative approval has been granted may access operational rider functions.
+
+Pending, rejected, suspended or inactive applicants must never receive customer requests or switch themselves to Free.
+
+Preserve the Batch 2C application-review implementation and its nine existing administrative review actions.
+
+### Security
+
+Preserve the Batch 1.5 security hardening.
+
+- Never expose the Supabase service-role key to browser code.
+- Never trust frontend role checks.
+- Preserve `requireRiderSession`, `requireAdminSession`, `isActiveAdminActor` and the existing CSRF/origin protections.
+- Use RLS-scoped Supabase clients for ordinary customer, rider and administrator data access.
+- Use privileged server-side access only where absolutely necessary and only after server-side authorization.
+- New SECURITY DEFINER database functions must use a hardened empty `search_path`, restricted execution grants and explicit authorization checks.
+- Enforce ownership and authorization in PostgreSQL as well as in application code.
+- Never accept user-supplied administrator IDs, rider IDs, ownership fields or status fields as authoritative.
+- Keep sensitive administrative operations auditable.
+
+Never weaken or remove existing RLS policies, triggers, grants or protected-column guards to make a feature work.
+
+## 4. PHASE 0 — AUDIT BEFORE IMPLEMENTATION
+
+Before modifying code, inspect the current `main` branch and all relevant migrations.
+
+Create a requirements-to-implementation matrix covering:
+
+1. Rider availability and location.
+2. Customer pickup and fare guidance.
+3. Customer request creation and cancellation.
+4. Rider request discovery.
+5. Matching and notification batches.
+6. Offers and counteroffers.
+7. Atomic fare agreement.
+8. Privacy-controlled information disclosure.
+9. Trip lifecycle.
+10. Customer and rider history.
+11. Feedback and problem reporting.
+12. Admin monitoring and operational controls.
+13. Scheduled processing and expiry.
+
+For every requirement, classify it as:
+
+- Already implemented and verified.
+- Partially implemented.
+- UI-only.
+- Backend missing.
+- Database migration required.
+- Blocked by real operational configuration.
+
+Inspect the actual database schema represented by existing migrations. If a development database connection is available, verify the target Supabase project reference first and perform read-only schema inspection.
+
+Do not assume migration `0012` has been applied merely because its SQL file exists. Its previous implementation report identified it as awaiting manual application.
+
+Do not modify a live or production database. Create reviewed, additive migration files in the repository for manual application.
+
+After the audit, proceed with implementation. Do not stop at the report unless you discover a genuine blocking schema or security conflict that cannot safely be resolved.
+
+## 5. STAGE 2 — COMPLETE CUSTOMER AND RIDER CORE OPERATIONS
+
+### A. Rider availability and foreground GPS
+
+Implement real availability and location APIs.
+
+Expected functionality:
+
+- Rider can switch between Offline, Free and Busy.
+- Free availability expires automatically after 30 minutes.
+- Expiry must be calculated using server/database time, never a timestamp supplied by the browser.
+- Rider must have a valid, sufficiently recent foreground GPS position before becoming Free.
+- While the rider application is active and Free, refresh location approximately every 60–120 seconds.
+- Use the configured stale-location threshold, initially 10 minutes.
+- A stale, unavailable or out-of-pilot location automatically makes a rider unavailable for matching.
+- Approved and active status must be checked on every availability mutation.
+- A rider cannot switch to Free while assigned to an agreed or active trip.
+- Accepting a request automatically makes the rider Busy.
+- After completing a trip, require a fresh location update before the rider can become Free again.
+- Provide a manual renewal action after availability expires.
+
+Do not claim that a PWA can reliably collect background GPS when its browser is closed.
+
+Implement server-side database enforcement through suitable RPCs or equivalent atomic operations.
+
+Keep existing `is_online` compatibility intact where other application logic depends on it. Document the mapping between legacy state and the new availability states.
+
+### B. Pilot geography and fare guidance
+
+Complete the missing operational data endpoints.
+
+The customer must be able to retrieve:
+
+- Active pilot areas and service zones.
+- Approved, active and verified landmarks.
+- Supported destinations.
+- Directional fare guidance for a selected pickup and destination.
+
+Use the actual operational `public.zones` table for service coverage.
+
+Do not treat imported `geo_wards` reference polygons as active service zones.
+
+Implement deterministic point-in-polygon validation using the saved operational boundaries. Resolve the pickup zone on the server; never trust a zone ID supplied by the browser.
+
+Fare resolution must follow this priority:
+
+1. Verified active directional route fare.
+2. Verified active directional zone fare.
+3. No fare guidance if neither exists.
+
+Preserve directionality: A → B must not automatically inherit B → A pricing.
+
+The fare record must support its configured NGN minimum, recommended and maximum values.
+
+Complete any missing administrator APIs for:
+- Landmarks: create, edit, verify, deactivate.
+- Directional route fares: create, edit, deactivate.
+- Directional zone fares: create, edit, deactivate.
+
+Reuse existing admin components and the existing service-zone management implementation.
+
+Do not fabricate landmarks, coordinates or verified market prices.
+
+If the real pilot data is unavailable, the interfaces must show useful empty states and explain which administrative data must be configured.
+
+### C. Customer pickup and request creation
+
+Wire the existing CustomerDiscoveryFlow to working backend functionality.
+
+The customer journey must support:
+
+1. Customer guest-session initialization.
+2. Pickup selection through browser GPS.
+3. Draggable pickup pin and map placement.
+4. Location permission denial or unavailable GPS.
+5. Manual verified-landmark fallback.
+6. Active pilot-boundary validation.
+7. Supported destination selection.
+8. Directional fare guidance.
+9. Customer-entered whole-naira fare proposal.
+10. Final request confirmation and submission.
+11. Active request status and cancellation.
+
+The backend must validate every request independently of the browser.
+
+Store the exact pickup coordinates and necessary pickup notes securely. Resolve the relevant operational zone authoritatively on the server.
+
+Review the existing `ride_requests` schema carefully. Migration `0004` originally requires `pickup_landmark_id`; the current customer UI supports coordinate-based pickup. Reconcile this mismatch through a safe, additive migration if necessary.
+
+Do not silently fabricate a nearby landmark or change the meaning of existing records.
+
+Validate:
+- Customer session ownership.
+- Active pilot-area coverage.
+- Pickup coordinates and boundary.
+- Destination and zone activity.
+- Verified fare guidance.
+- Positive whole-naira proposed fare.
+- Valid pickup and drop-off notes.
+- Request expiry.
+- All server-controlled fields.
+
+Do not invent a hard upper or lower customer-offer restriction if none exists in the approved product rules. Use any existing configuration and validation rules; otherwise validate safe integer NGN values and document the unresolved operational decision.
+
+The customer must be able to retrieve only their own active and historical ride requests.
+
+Implement request cancellation with explicit confirmation and appropriate reason handling.
+
+## 6. STAGE 3 — IMPLEMENT THE OPERATIONAL MARKETPLACE
+
+### A. Eligible-rider matching
+
+Implement server-side matching using the rider's latest valid foreground GPS position.
+
+A rider is eligible only when:
+
+- Account is active.
+- Rider is approved.
+- Verification is complete.
+- Availability status is Free.
+- Free expiry is still in the future.
+- Location is not stale.
+- Location is inside the active service area.
+- Rider is not already assigned to another agreed/in-progress trip.
+- Rider has not already been notified about the same request.
+
+Calculate straight-line distance using a reliable Haversine implementation. Do not purchase a routing API or claim that straight-line distance is road distance.
+
+Initial configurable matching rules:
+
+| Elapsed time | Search radius | Action |
+|---|---:|---|
+| 0 seconds | 1.0 km | Notify up to 5 nearest eligible riders |
+| 60 seconds | 1.5 km | Notify up to 5 additional riders |
+| 120 seconds | 2.0 km | Notify up to 5 additional riders |
+| 180 seconds | — | Expire the request if no agreement exists |
+
+Persist notification records.
+
+Never notify the same rider twice for the same request during radius expansion.
+
+Do not depend on a customer's browser remaining open for matching to proceed.
+
+### B. Rider request discovery
+
+Create the necessary rider APIs and connect them to the existing RiderShell and RiderDashboard.
+
+Riders must see actual database-backed requests for which they have been notified.
+
+Before agreement, display only:
+- Pickup area or landmark.
+- Approximate distance to pickup.
+- Destination.
+- Customer-proposed fare.
+- Indicative fare guidance.
+- Request expiry and response status.
+
+Do not expose exact customer pickup coordinates, full pickup notes or phone number before agreement.
+
+Support incoming request updates through Supabase Realtime, with polling and manual refresh as fallback.
+
+### C. Offers and negotiation
+
+Implement the existing one-counteroffer marketplace model.
+
+Rider actions:
+- Accept the customer's proposed fare.
+- Submit one counteroffer.
+- Decline the request.
+
+Customer actions:
+- Accept a rider counteroffer.
+- Decline a rider counteroffer.
+
+Rules:
+
+- A rider must not submit more than one counteroffer for the same request.
+- A counteroffer must be a valid positive whole-naira amount.
+- Declining a counteroffer must not cancel the customer's request.
+- Other eligible riders may still respond while the request remains open.
+- Expired or cancelled requests cannot receive new offers.
+- A rider cannot respond to requests they were not authorised to see.
+- Duplicate requests caused by double-clicks or network retries must not create duplicate offers.
+
+Use the existing `offers` schema and statuses where possible. Extend it additively only if required.
+
+Clearly record whether an offer represents acceptance of the original customer amount or a counteroffer.
+
+### D. Atomic agreement — critical requirement
+
+Agreement must be enforced transactionally in PostgreSQL.
+
+Two riders may attempt to accept the same request almost simultaneously.
+
+Exactly one rider must win.
+
+Use a suitable transaction and row-locking or atomic RPC strategy to ensure:
+
+- Only one rider can be assigned.
+- Only one final agreed fare can be recorded.
+- Losing riders receive an understandable unavailable/already-matched response.
+- Winning rider automatically becomes Busy.
+- All other pending offers are closed, expired or superseded.
+- Further dispatch notifications stop.
+- Agreement timestamps and event records are written consistently.
+
+Customer acceptance of a rider counteroffer must also use this atomic agreement pathway.
+
+Do not implement matching acceptance as multiple independent frontend/API updates that could leave inconsistent records.
+
+### E. Privacy unlock after agreement
+
+After successful agreement, and only then, reveal to the matched parties:
+
+- Exact pickup coordinates.
+- Full pickup instruction/notes.
+- Customer phone number to the matched rider.
+- Rider phone number and appropriate rider identity information to the customer.
+- Agreed fare.
+
+Only the customer who owns the request and the assigned rider may access these details.
+
+All other riders, customers and unrelated authenticated users must remain unable to retrieve them.
+
+Use separate safe response projections for pre-agreement and post-agreement states. Never return private fields and rely on the interface to hide them.
+
+### F. Trip lifecycle
+
+Implement server-enforced state transitions using the existing database status model. Reconcile it with the PRD without blindly adding duplicate enum values.
+
+Required progression:
+
+`searching → agreed → rider_en_route/arrived → in_progress → completed`
+
+Terminal alternatives:
+- `cancelled`
+- `expired`
+
+The existing UI distinguishes heading to pickup from arrived at pickup. Preserve that distinction using the correct combination of status and timestamps.
+
+Enforce the following:
+
+1. Agreement must exist before the rider can head to pickup.
+2. The rider can mark arrival only when assigned to that request.
+3. The trip cannot start before arrival is recorded.
+4. Only the matched rider may start and complete the trip.
+5. The agreed fare cannot be altered after agreement.
+6. A rider must provide the explicit Trip finished action to complete the trip.
+7. Completing a trip must update the rider's availability safely.
+8. The customer and rider must receive the latest state.
+9. Every transition must be recorded in the immutable event timeline.
+
+Cancellation:
+
+- Either party may cancel before pickup, with a required reason.
+- Record who cancelled, when and why.
+- Do not impose cancellation fees.
+- After the trip enters `in_progress`, remove the ordinary cancellation action and provide a report-problem/support pathway.
+- Do not let an unrelated user cancel or modify another person's trip.
+
+An administrator may close a stuck trip only through a protected action requiring a reason and an audit record.
+
+### G. Customer and rider history, feedback and reports
+
+Implement real history APIs and connect the existing history components.
+
+Customer:
+- Own ride history.
+- Active and completed ride details.
+- Cancelled and expired requests.
+- Completed-trip feedback.
+- Problem reporting.
+
+Rider:
+- Own completed and cancelled trip history.
+- Agreed fare and route summary.
+- Trip details.
+- Relevant cancellation information.
+
+Feedback:
+- Accept only feedback associated with a valid trip.
+- Prevent duplicate submissions by the same author where the schema requires one submission.
+- Validate rating/thumbs and comment length.
+- Keep reports private and available for appropriate administrative review.
+
+Do not create fake history records or sample feedback.
+
+## 7. ADMINISTRATIVE OPERATIONAL MONITORING
+
+Complete the existing Admin A09 and related monitoring functionality.
+
+The administrator must be able to monitor:
+
+- Open/searching requests.
+- Current matching radius.
+- Number of riders notified.
+- Offers and counteroffers.
+- Matched requests and active trips.
+- Available, Busy and stale-location riders.
+- Requests without responses.
+- Cancelled and expired requests.
+- Completed trips.
+- Reported operational problems.
+
+Support filters and useful empty/error/loading states.
+
+Include key pilot metrics:
+- Total valid requests.
+- Request-to-agreement rate.
+- Time to first rider response.
+- Time to agreement.
+- Agreement-to-arrival time.
+- Completion rate.
+- Cancellation reasons.
+- Requests requiring manual intervention.
+
+Always show the relevant sample size alongside percentages.
+
+Preserve existing audit activity and append-only audit logging.
+
+An admin must not be able to bypass authorization by directly opening an API endpoint or changing a URL.
+
+## 8. SCHEDULED PROCESSING AND REALTIME
+
+Implement reliable server-side scheduled processing for:
+
+- Matching radius expansion.
+- Request expiry.
+- Pending offer expiry.
+- Rider Free-status expiry.
+- Stale-location availability enforcement.
+
+Scheduled processing must be idempotent. Running the same scheduled task twice must not create duplicate notifications or regress a completed/cancelled request.
+
+Inspect the actual Vercel deployment configuration and available Supabase scheduling capabilities before choosing the mechanism.
+
+Use an existing supported scheduler where possible. Do not introduce a paid third-party service or assume the hosting plan supports a feature without checking.
+
+For an authenticated scheduled HTTP endpoint, protect it using a server-only secret such as `CRON_SECRET`. Never expose that secret to the browser.
+
+If a required scheduled service cannot be activated without an upgrade or external service, implement the safe server/database processing logic and clearly identify the remaining scheduling configuration. Do not claim automatic scheduled operation until it has actually been configured and tested.
+
+Realtime should be the primary in-app update mechanism where available.
+
+Implement reliable polling/reconnection/manual refresh fallbacks.
+
+Web Push may be added as a best-effort supplement only where the existing infrastructure supports it. Never make push permission a requirement for receiving in-app requests.
+
+## 9. DATABASE MIGRATIONS
+
+Inspect migrations `0001`–`0012` before writing SQL.
+
+The existing marketplace tables were already introduced in migration `0004`. Do not create duplicate versions.
+
+Create new sequential, additive migration files beginning with the next available migration number.
+
+Migrations may need to provide:
+
+- Rider availability status and 30-minute expiry.
+- Rider foreground GPS coordinates and timestamps.
+- Pickup coordinate and accuracy storage.
+- Safe pickup-landmark optionality if required for coordinate-based pickup.
+- Any missing marketplace relationship or offer constraints.
+- Atomic dispatch and agreement RPCs.
+- Trip lifecycle validation and timestamps.
+- Notification and event constraints/indexes.
+- Feedback uniqueness and validation.
+- Scheduled processing support where appropriate.
+- RLS and minimal grants for any new table or function.
+
+Preserve all existing records.
+
+Do not drop tables, recreate existing data or remove historical invitations.
+
+Do not disable FORCE RLS.
+
+Do not weaken immutable audit/event protections.
+
+Every new database object must have deliberate privileges and RLS policies.
+
+Ensure migrations can be applied in order to a clean development database and are safe against the actual existing schema.
+
+If an existing database constraint conflicts with the product requirement, explain the conflict and resolve it through a carefully designed additive migration, not by editing an old migration or bypassing security.
+
+Do not execute migration SQL against the live Supabase database from this task. Provide the final ordered migration files for review and manual application.
+
+## 10. INTERFACE INTEGRATION
+
+Reuse the existing design system and visual components.
+
+Preserve the ZOGBEM identity:
+- Navy: `#0F2A43`
+- Amber: `#F5A524`
+- Success: `#1E9E5A`
+- Background: `#F4F6F8`
+- White surfaces and existing Inter typography.
+
+Maintain the established responsive layouts and accessibility standards.
+
+Wire existing components rather than replacing them unnecessarily.
+
+Every important action must provide:
+- Loading/processing state.
+- Disabled state during submission.
+- Success feedback.
+- Clear validation errors.
+- Server/network error handling.
+- Expired/unavailable request handling.
+- Reconnection or retry behaviour where relevant.
+
+Do not use hardcoded sample riders, fake requests, fabricated fares, simulated GPS or mock approvals in the operational application.
+
+If no real data exists, show honest empty states.
+
+## 11. TESTING — REQUIRED BEFORE DECLARING COMPLETION
+
+Use the existing repository test framework and add comprehensive tests.
+
+### Unit tests
+- Haversine distance calculation.
+- Pilot-boundary validation.
+- Rider eligibility.
+- Free expiry.
+- Stale-location detection.
+- Matching radius and batch selection.
+- Directional fare lookup.
+- Counteroffer restrictions.
+- Request/offer expiry.
+- Trip transition rules.
+
+### Security and authorization tests
+- Customer A cannot read or cancel Customer B's request.
+- Rider A cannot see Rider B's private data.
+- Unapproved riders cannot receive requests.
+- Suspended riders cannot switch to Free.
+- Riders cannot read notifications not assigned to them.
+- Exact coordinates and phone numbers remain hidden before agreement.
+- Only the matched rider and request owner can retrieve post-agreement details.
+- Non-admin users cannot access administrative APIs.
+- No client code contains service-role references.
+
+### Concurrency and integration tests
+- Two riders attempting to accept the same request simultaneously.
+- Customer accepting a counteroffer.
+- Customer declining a counteroffer while the search remains open.
+- Duplicate API submissions.
+- Radius expansion without repeated notification.
+- Request expiry without the customer browser remaining open.
+- Rider availability expiry without the rider browser remaining open.
+- Cancellation before pickup.
+- Rejected cancellation after trip start.
+- Correct rider/customer history isolation.
+- Realtime disconnect and recovery.
+
+Use isolated test fixtures and clean them up. Do not use actual customer or rider records for automated tests.
+
+Where live development Supabase tests are possible, run them only against the confirmed development project. If live access is unavailable, clearly separate automated tests from uncompleted live integration verification.
+
+### Final build checks
+
+Run the repository's actual scripts for:
+- Automated tests.
+- TypeScript checking.
+- Linting.
+- Production build.
+
+Do not invent passing results. Fix regressions before reporting completion.
+
+## 12. DEFINITION OF DONE
+
+The operational marketplace is complete only when:
+
+1. A real customer guest session can submit a valid request.
+2. Pickup coordinates are verified against an active service boundary.
+3. Only supported destinations and configured fare guidance are offered.
+4. Approved riders can become Free with fresh GPS.
+5. Free status expires correctly after 30 minutes.
+6. Eligible riders receive actual requests through database-backed dispatch.
+7. Radius expansion follows the configured schedule without duplicate notifications.
+8. A rider can accept or submit one counteroffer.
+9. The customer can accept or decline a counteroffer.
+10. Only one rider can win an agreement.
+11. Private pickup and contact information remains hidden until agreement.
+12. The matched rider can mark arrival, start and complete the trip in order.
+13. Cancellation, expiry and completion are persisted correctly.
+14. Customer and rider histories show genuine records.
+15. Feedback and problem reports are saved securely.
+16. Admin can monitor live requests and trips.
+17. Scheduled processing works or its exact unconfigured dependency is clearly identified.
+18. Existing authentication, security hardening, admin approval and public rider registration remain intact.
+19. Tests and production build pass.
+
+## 13. DELIVERY REPORT
+
+When implementation is complete, provide a structured report with:
+
+1. Original requirements and completion status.
+2. Features already present and preserved.
+3. Files created and modified.
+4. API endpoints implemented.
+5. Database migrations created, with purpose and execution order.
+6. Security/RLS changes.
+7. Scheduled processing mechanism and configuration requirements.
+8. Automated test results.
+9. TypeScript, lint and production build results.
+10. Live Supabase verification results, clearly distinguished from mocked tests.
+11. Remaining manual steps, real-world data requirements and environment variables.
+12. Any unmet acceptance criteria and the reason.
+
+Do not deploy to Vercel, change hosting, alter OAuth settings, execute production migrations or change existing Supabase credentials.
+
+Do not declare the marketplace production-ready merely because the build succeeds.
+
+**Work through Stage 2 prerequisites first, then Stage 3 matching and trip operations, then administrative integration and final verification. Do not rebuild completed work. Implement the actual missing functionality and preserve the current application.**

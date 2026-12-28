@@ -1,0 +1,6 @@
+{
+  "name": "ZOGBEM",
+  "description": "Ilorin hyperlocal okada ride-request marketplace — Phase 1 foundation for customers, riders, and administrators.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
