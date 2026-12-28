@@ -2677,6 +2677,7 @@ SET search_path = ''
 AS $$
 DECLARE
   v_now TIMESTAMPTZ := pg_catalog.now();
+  v_request_id UUID;
   v_claim RECORD;
   v_stage_notif_count INTEGER := 0;
 BEGIN
@@ -2688,6 +2689,19 @@ BEGIN
   IF p_ride_request_id IS NULL
      OR p_matching_stage NOT BETWEEN 1 AND 3
      OR p_claim_token IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  -- Canonical lock order: ride_requests -> ride_request_stage_dispatches.
+  -- Matches claim_matching_stage_dispatch() and write_matching_stage_notifications()
+  -- to prevent AB-BA deadlocks during concurrent stale-claim reclamation and completion.
+  SELECT rr.id
+  INTO v_request_id
+  FROM public.ride_requests rr
+  WHERE rr.id = p_ride_request_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
     RETURN FALSE;
   END IF;
 

@@ -11,7 +11,8 @@
 | --- | --- | --- | --- |
 | **Production Reference** (`charlesmiz/Zogbem`) | `main` | `eee7d398daffe512f538218d22ad9914eda08a0e` | Latest inspected commit: `"fix(legal): add governing courts placeholder to legal config"`. Contains migrations `0001`–`0012` (141 tracked files). |
 | **Staging Baseline** (`charlesmiz/stage-2-3-marketplace-review`) | `main` | `ddb1085eaaecf7e0e55ab95c531858ade470f774` | Baseline before Stage 2 & Stage 3 security remediation work. |
-| **Staging Remediation Commit** (`charlesmiz/stage-2-3-marketplace-review`) | `main` | `92eaaaae6944607ac6e6aac6aa0f0409572bac0f` | Stage 2 & Stage 3 security remediation commit in `charlesmiz/stage-2-3-marketplace-review` (with follow-up Migration 0015 trigger-permission and fenced-claim corrections applied on top before final selective port). |
+| **Staging Remediation Commit** (`charlesmiz/stage-2-3-marketplace-review`) | `main` | `92eaaaae6944607ac6e6aac6aa0f0409572bac0f` | Initial Stage 2 & Stage 3 security remediation commit. |
+| **Reviewed Staging Correction Base** (`charlesmiz/stage-2-3-marketplace-review`) | `main` | `57a0f4dde63dd95f9ca5444f705d68469e5b00fd` | Trigger-permission and fenced-claim correction commit; final dispatch lock-ordering correction (`ride_requests -> ride_request_stage_dispatches` in `complete_matching_stage_dispatch()`) is applied on top of this commit. |
 
 ---
 

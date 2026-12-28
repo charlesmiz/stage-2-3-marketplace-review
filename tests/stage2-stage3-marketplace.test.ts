@@ -2374,3 +2374,77 @@ test('Security Static Verification: Server routes, views, and UI use hardened RP
   );
 });
 
+test('Security Static Verification (Lock-Order Audit): complete_matching_stage_dispatch() locks ride_requests FOR UPDATE before ride_request_stage_dispatches FOR UPDATE', () => {
+  // Static SQL inspection ONLY — NOT a live PostgreSQL concurrency test.
+  // Live database integration testing against an isolated Supabase staging project remains outstanding.
+  const sql0015 = fs.readFileSync(
+    path.join(ROOT, 'supabase/migrations/0015_stage2_stage3_security_remediation.sql'),
+    'utf8'
+  );
+
+  const completeFnMatch = sql0015.match(
+    /CREATE OR REPLACE FUNCTION public\.complete_matching_stage_dispatch\([\s\S]*?\$\$;/
+  );
+  assert.ok(
+    completeFnMatch,
+    'public.complete_matching_stage_dispatch() must exist in Migration 0015'
+  );
+  const completeFnBody = completeFnMatch[0];
+
+  const requestLockMatch = completeFnBody.match(
+    /FROM\s+public\.ride_requests[\s\S]*?FOR\s+UPDATE;/
+  );
+  const dispatchLockMatch = completeFnBody.match(
+    /FROM\s+public\.ride_request_stage_dispatches[\s\S]*?FOR\s+UPDATE;/
+  );
+
+  assert.ok(
+    requestLockMatch && requestLockMatch.index !== undefined,
+    'complete_matching_stage_dispatch() must lock public.ride_requests with FOR UPDATE'
+  );
+  assert.ok(
+    dispatchLockMatch && dispatchLockMatch.index !== undefined,
+    'complete_matching_stage_dispatch() must lock public.ride_request_stage_dispatches with FOR UPDATE'
+  );
+  assert.ok(
+    requestLockMatch.index < dispatchLockMatch.index,
+    'complete_matching_stage_dispatch() must lock public.ride_requests BEFORE public.ride_request_stage_dispatches'
+  );
+
+  // Verify safe FALSE return if ride_requests row no longer exists before touching dispatch claim
+  const betweenLocks = completeFnBody.slice(
+    requestLockMatch.index,
+    dispatchLockMatch.index
+  );
+  assert.match(betweenLocks, /IF\s+NOT\s+FOUND\s+THEN[\s\S]*?RETURN\s+FALSE;/);
+
+  // Confirm all three dispatch RPCs share the exact same canonical lock order
+  for (const fnName of [
+    'claim_matching_stage_dispatch',
+    'write_matching_stage_notifications',
+    'complete_matching_stage_dispatch',
+  ]) {
+    const fnMatch = sql0015.match(
+      new RegExp(
+        `CREATE OR REPLACE FUNCTION public\\.${fnName}\\([\\s\\S]*?\\$\\$;`
+      )
+    );
+    assert.ok(fnMatch, `public.${fnName}() must exist in Migration 0015`);
+    const body = fnMatch[0];
+    const reqIdx = body.search(/FROM\s+public\.ride_requests[\s\S]*?FOR\s+UPDATE;/);
+    const dispIdx = body.search(
+      /FROM\s+public\.ride_request_stage_dispatches[\s\S]*?FOR\s+UPDATE;/
+    );
+    assert.ok(reqIdx >= 0, `${fnName} must lock public.ride_requests FOR UPDATE`);
+    assert.ok(
+      dispIdx >= 0,
+      `${fnName} must lock public.ride_request_stage_dispatches FOR UPDATE`
+    );
+    assert.ok(
+      reqIdx < dispIdx,
+      `${fnName} must lock public.ride_requests before public.ride_request_stage_dispatches`
+    );
+  }
+});
+
+
